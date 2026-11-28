@@ -463,3 +463,49 @@ test('mergeSheetsPayloadIntoState keeps the gauge when the newest fill has no fu
   assert.equal(second.addedFuelCount, 1);
   assert.equal(second.state.vehicle.fuelPercent, 45);
 });
+
+test('mergeSheetsPayloadIntoState enriches an existing fill with the fuel level from the sheet', () => {
+  const rowWithoutLevel = [
+    '2026-11-27T08:00:00.000Z', 235087, 551, 500, 32.95, 15.175, 11.19, 3.002, '', '', 'ตำบล ศีรษะจรเข้ใหญ่ - บางจาก กม.22 (ดีเซล B20)',
+  ];
+  const rowWithLevel = [
+    '2026-11-27T08:00:00.000Z', 235087, 551, 500, 32.95, 15.175, 11.19, 3.002, 0.45, 33.75, 'ตำบล ศีรษะจรเข้ใหญ่ - บางจาก กม.22 (ดีเซล B20)',
+  ];
+  // รอบ 27 พ.ย. เข้ามาครั้งแรกโดยไม่มีระดับน้ำมัน (เหมือนรอบที่สร้างด้วยโค้ดเก่า)
+  const first = mergeSheetsPayloadIntoState(SEED_VEHICLE_STATE, {
+    status: 'success',
+    fuelLogs: [rowWithoutLevel],
+    maintenanceLogs: [],
+  });
+  assert.equal(first.addedFuelCount, 1);
+  assert.equal(first.state.vehicle.fuelPercent, 55);
+  const logBefore = findLatestFuelLog(first.state.fuelLogs);
+  assert.ok(logBefore);
+  assert.equal(logBefore.fuelPercent, undefined);
+  // ดึงซ้ำโดยชีตมีระดับน้ำมันแล้ว — รอบเดิมต้องได้ระดับ 45% และเกจตามเป็น 45% (ไม่เพิ่มรอบใหม่)
+  const second = mergeSheetsPayloadIntoState(first.state, {
+    status: 'success',
+    fuelLogs: [rowWithLevel],
+    maintenanceLogs: [],
+  });
+  assert.equal(second.addedFuelCount, 0);
+  assert.equal(second.state.fuelLogs.length, first.state.fuelLogs.length);
+  const logAfter = findLatestFuelLog(second.state.fuelLogs);
+  assert.ok(logAfter);
+  assert.equal(logAfter.odometer, 235087);
+  assert.equal(logAfter.fuelPercent, 45);
+  assert.equal(logAfter.fuelLitersRemaining, 33.75);
+  assert.equal(second.state.vehicle.fuelPercent, 45);
+  // หลังจากนั้นพีปรับเกจมือเป็น 40% ดึงซ้ำต้องไม่เด้งกลับไป 45%
+  const manualState = {
+    ...second.state,
+    vehicle: { ...second.state.vehicle, fuelPercent: 40 },
+  };
+  const third = mergeSheetsPayloadIntoState(manualState, {
+    status: 'success',
+    fuelLogs: [rowWithLevel],
+    maintenanceLogs: [],
+  });
+  assert.equal(third.addedFuelCount, 0);
+  assert.equal(third.state.vehicle.fuelPercent, 40);
+});

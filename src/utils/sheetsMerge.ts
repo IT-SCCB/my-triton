@@ -475,19 +475,43 @@ export function mergeSheetsPayloadIntoState(
         ).trim() || 'เพิ่มจาก Google Sheets';
       const incomingId = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : '';
 
-      const isDuplicate = next.fuelLogs.some(
-        (existing) =>
-          (incomingId && existing.id === incomingId) ||
-          (existing.date === date && existing.odometer === odometer)
-      );
-      if (isDuplicate) continue;
-
       const sheetFuelPercent = parseFuelPercentValue(
         item.fuelPercent ?? item.fuelPct ?? item.fuelLevel ?? item['ระดับน้ำมัน']
       );
       const sheetFuelLiters = parseFlexibleNumber(
         item.fuelLitersRemaining ?? item.fuelLiters ?? item.remainingLiters
       );
+
+      const existingLog = next.fuelLogs.find(
+        (existing) =>
+          (incomingId && existing.id === incomingId) ||
+          (existing.date === date && existing.odometer === odometer)
+      );
+      if (existingLog) {
+        // รอบนี้มีอยู่แล้ว แต่ยังไม่มีระดับน้ำมัน — เติมระดับจากชีตลงไป
+        // (รอบเก่าที่สร้างด้วยโค้ดก่อนมีฟีเจอร์ % น้ำมัน) เกจจะตามรอบล่าสุดเอง
+        if (
+          (existingLog.fuelPercent === undefined ||
+            existingLog.fuelPercent === null) &&
+          sheetFuelPercent !== undefined
+        ) {
+          existingLog.fuelPercent = sheetFuelPercent;
+          if (sheetFuelLiters > 0) {
+            existingLog.fuelLitersRemaining = Number(
+              sheetFuelLiters.toFixed(2)
+            );
+          }
+        } else if (
+          (existingLog.fuelLitersRemaining === undefined ||
+            existingLog.fuelLitersRemaining === null) &&
+          sheetFuelLiters > 0
+        ) {
+          existingLog.fuelLitersRemaining = Number(
+            sheetFuelLiters.toFixed(2)
+          );
+        }
+        continue;
+      }
 
       next.fuelLogs.push({
         id: incomingId || `fuel-sheet-${nowStamp}-${i}`,
