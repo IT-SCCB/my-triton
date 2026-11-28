@@ -1492,12 +1492,29 @@ export function validateFuelInput(input: FuelFormInput): ValidationResult {
   return { valid: true };
 }
 
-export function buildGasSyncPayload(state: VehicleMaintenanceState) {
+const GAS_CELL_SAFE_CHAR_LIMIT = 45000;
+
+export function compactStateForGasSync(
+  state: VehicleMaintenanceState
+): VehicleMaintenanceState {
+  const compactedLegalDocs = (state.legalDocuments ?? []).map((doc) => {
+    const { imageDataUrl: _omitImage, ...rest } = doc;
+    return rest;
+  });
+
   return {
-    odometer: state.vehicle.currentOdometer,
-    fuelPercent: state.vehicle.fuelPercent,
-    fuelLogs: state.fuelLogs,
-    maintenanceItems: state.services.map((s) => ({
+    ...state,
+    legalDocuments: compactedLegalDocs,
+  };
+}
+
+export function buildGasSyncPayload(state: VehicleMaintenanceState) {
+  const compactedState = compactStateForGasSync(state);
+  const basePayload = {
+    odometer: compactedState.vehicle.currentOdometer,
+    fuelPercent: compactedState.vehicle.fuelPercent,
+    fuelLogs: compactedState.fuelLogs,
+    maintenanceItems: compactedState.services.map((s) => ({
       id: s.id,
       title: s.title,
       date: formatThaiDate(s.date, 'short'),
@@ -1513,6 +1530,17 @@ export function buildGasSyncPayload(state: VehicleMaintenanceState) {
       notes: s.notes,
       revisionNote: s.revisionNote,
     })),
-    fullState: state,
+    fullState: compactedState,
+  };
+
+  // Google Sheets limits a single cell to 50,000 characters; trim redundant mirror fields if large
+  if (JSON.stringify(basePayload).length <= GAS_CELL_SAFE_CHAR_LIMIT) {
+    return basePayload;
+  }
+
+  return {
+    odometer: compactedState.vehicle.currentOdometer,
+    fuelPercent: compactedState.vehicle.fuelPercent,
+    fullState: compactedState,
   };
 }

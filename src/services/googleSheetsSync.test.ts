@@ -6,6 +6,7 @@ import {
   normalizeLegacyGasPayload,
   normalizeSheetDateToIso,
 } from '../utils/sheetsMerge';
+import { buildGasSyncPayload } from '../utils/maintenance';
 import {
   formatLastSyncBadgeTime,
   hasImportableSheetsPayload,
@@ -261,4 +262,38 @@ test('mergeSheetsPayloadIntoState adds a genuinely new legacy maintenance row wi
   assert.equal(added.totalCost, 2800);
   assert.equal(added.intervalKm, 40000);
   assert.equal(added.category, 'brakes_tires');
+});
+
+test('buildGasSyncPayload strips oversized legal document images to stay under Google Sheets cell limit and merge preserves local photos', () => {
+  const largePhoto = `data:image/jpeg;base64,${'A'.repeat(120000)}`;
+  const stateWithPhoto = {
+    ...SEED_VEHICLE_STATE,
+    legalDocuments: [
+      {
+        id: 'doc-por-ror-bor',
+        docType: 'compulsory_insurance' as const,
+        title: 'พ.ร.บ. รถยนต์ 2569',
+        provider: 'วิริยะประกันภัย',
+        policyNumber: 'PRB-9999',
+        issueDate: '2026-01-01',
+        expiryDate: '2027-01-01',
+        alertDaysBefore: 30,
+        alertEnabled: true,
+        cost: 967,
+        imageDataUrl: largePhoto,
+      },
+    ],
+  };
+
+  const payload = buildGasSyncPayload(stateWithPhoto);
+  const serialized = JSON.stringify(payload);
+  assert.ok(
+    serialized.length < 50000,
+    `GAS payload (${serialized.length} chars) must stay under Google Sheets 50,000 char cell limit`
+  );
+  assert.equal(payload.fullState.legalDocuments?.[0]?.imageDataUrl, undefined);
+
+  const merged = mergeSheetsPayloadIntoState(stateWithPhoto, { fullState: payload.fullState });
+  assert.equal(merged.state.legalDocuments?.length, 1);
+  assert.equal(merged.state.legalDocuments?.[0]?.imageDataUrl, largePhoto);
 });

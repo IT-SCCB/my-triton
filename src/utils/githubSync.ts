@@ -146,14 +146,17 @@ export function formatGitHubPushTimestamp(isoDate: string | null): string {
   }
 }
 
+const LOCAL_BACKUP_KEY = 'ouanpee_github_sync_backup_v1';
+
 function readCachedSnapshot(
   repo: string,
   branch: string,
-  nowMs: number
+  nowMs: number,
+  allowExpired = false
 ): GitHubSyncSnapshot | null {
   if (
     memoryCache &&
-    nowMs - memoryCache.cachedAtMs < GITHUB_SYNC_CACHE_TTL_MS &&
+    (allowExpired || nowMs - memoryCache.cachedAtMs < GITHUB_SYNC_CACHE_TTL_MS) &&
     memoryCache.snapshot.repo === repo &&
     memoryCache.snapshot.branch === branch
   ) {
@@ -161,22 +164,26 @@ function readCachedSnapshot(
   }
 
   if (typeof window === 'undefined') return null;
-  try {
-    const raw = window.sessionStorage.getItem(SESSION_CACHE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as CachedEntry;
-    if (
-      parsed?.snapshot &&
-      typeof parsed.cachedAtMs === 'number' &&
-      nowMs - parsed.cachedAtMs < GITHUB_SYNC_CACHE_TTL_MS &&
-      parsed.snapshot.repo === repo &&
-      parsed.snapshot.branch === branch
-    ) {
-      memoryCache = parsed;
-      return parsed.snapshot;
+  for (const storage of [window.sessionStorage, window.localStorage]) {
+    try {
+      const raw = storage.getItem(
+        storage === window.sessionStorage ? SESSION_CACHE_KEY : LOCAL_BACKUP_KEY
+      );
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as CachedEntry;
+      if (
+        parsed?.snapshot &&
+        typeof parsed.cachedAtMs === 'number' &&
+        (allowExpired || nowMs - parsed.cachedAtMs < GITHUB_SYNC_CACHE_TTL_MS) &&
+        parsed.snapshot.repo === repo &&
+        parsed.snapshot.branch === branch
+      ) {
+        memoryCache = parsed;
+        return parsed.snapshot;
+      }
+    } catch {
+      // Ignore storage errors
     }
-  } catch {
-    // Ignore storage errors
   }
   return null;
 }
@@ -187,6 +194,11 @@ function writeCachedSnapshot(snapshot: GitHubSyncSnapshot, nowMs: number): void 
   if (typeof window === 'undefined') return;
   try {
     window.sessionStorage.setItem(SESSION_CACHE_KEY, JSON.stringify(entry));
+  } catch {
+    // Ignore storage errors
+  }
+  try {
+    window.localStorage.setItem(LOCAL_BACKUP_KEY, JSON.stringify(entry));
   } catch {
     // Ignore storage errors
   }
@@ -282,6 +294,15 @@ export async function fetchGitHubSyncSnapshot(options?: {
   ]);
 
   if (repoRes.status === 'rejected' && commitRes.status === 'rejected') {
+    if (!options?.forceRefresh) {
+      const stale = readCachedSnapshot(repo, branch, nowMs, true);
+      if (stale) {
+        return {
+          ...stale,
+          runningCommitSha,
+        };
+      }
+    }
     throw repoRes.reason instanceof Error
       ? repoRes.reason
       : new Error('ไม่สามารถตรวจสอบสถานะ GitHub Repository ได้');

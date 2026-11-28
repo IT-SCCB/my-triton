@@ -94,22 +94,82 @@ export function isValidGasWebhookUrl(url: string): boolean {
   }
 }
 
+const GAS_FETCH_TIMEOUT_MS = 20000;
+
+function assertUsableGasUrl(trimmed: string): void {
+  if (!isValidGasWebhookUrl(trimmed)) {
+    throw new Error('URL ของ Google Apps Script Web App ไม่ถูกต้อง');
+  }
+  if (trimmed.includes('script.google.com') && trimmed.endsWith('/edit')) {
+    throw new Error(
+      'ลิงก์นี้เป็นหน้าแก้ไขสคริปต์ (/edit) กรุณา Deploy เป็น Web App แล้วใช้ลิงก์ลงท้ายด้วย /exec'
+    );
+  }
+}
+
+async function parseGasJsonResponse<T>(res: Response): Promise<T> {
+  const rawText = await res.text();
+  const trimmed = rawText.trim();
+
+  if (
+    trimmed.startsWith('<!DOCTYPE') ||
+    trimmed.startsWith('<html') ||
+    trimmed.startsWith('<HTML') ||
+    trimmed.includes('accounts.google.com')
+  ) {
+    throw new Error(
+      'Google Apps Script ตอบกลับเป็นหน้าเว็บ/ล็อกอินแทน JSON (กรุณาตั้งค่าสิทธิ์ Deploy Web App เป็น "ทุกคน / Anyone")'
+    );
+  }
+
+  if (!trimmed) {
+    return {} as T;
+  }
+
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch {
+    throw new Error('ข้อมูลตอบกลับจาก Google Apps Script ไม่ใช่ JSON ที่ถูกต้อง');
+  }
+}
+
+async function fetchGasWithTimeout(
+  url: string,
+  init: RequestInit
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), GAS_FETCH_TIMEOUT_MS);
+  try {
+    return await fetch(url, {
+      ...init,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error('หมดเวลาเชื่อมต่อ Google Sheets (เกิน 20 วินาที)');
+    }
+    throw new Error(
+      'เชื่อมต่อ Google Apps Script ไม่ได้ (ตรวจสอบอินเทอร์เน็ต, URL ลงท้าย /exec หรือตั้งค่าสิทธิ์ Web App เป็น "ทุกคน / Anyone")'
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function pullFromGoogleSheets(url: string): Promise<{
   hasData: boolean;
   data: unknown;
 }> {
   const trimmed = url.trim();
-  if (!isValidGasWebhookUrl(trimmed)) {
-    throw new Error('URL ของ Google Apps Script Web App ไม่ถูกต้อง');
-  }
+  assertUsableGasUrl(trimmed);
 
   const separator = trimmed.includes('?') ? '&' : '?';
   const fetchUrl = `${trimmed}${separator}_ts=${Date.now()}`;
-  const res = await fetch(fetchUrl, { method: 'GET' });
+  const res = await fetchGasWithTimeout(fetchUrl, { method: 'GET' });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
   }
-  const cloudData = (await res.json()) as unknown;
+  const cloudData = await parseGasJsonResponse<unknown>(res);
   return {
     hasData: hasImportableSheetsPayload(cloudData),
     data: cloudData,
@@ -121,19 +181,17 @@ export async function pushToGoogleSheets(
   state: VehicleMaintenanceState
 ): Promise<void> {
   const trimmed = url.trim();
-  if (!isValidGasWebhookUrl(trimmed)) {
-    throw new Error('URL ของ Google Apps Script Web App ไม่ถูกต้อง');
-  }
+  assertUsableGasUrl(trimmed);
 
   // Do not set Content-Type: application/json so Google Apps Script accepts CORS simple POST
-  const res = await fetch(trimmed, {
+  const res = await fetchGasWithTimeout(trimmed, {
     method: 'POST',
     body: JSON.stringify(buildGasSyncPayload(state)),
   });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
   }
-  const result = (await res.json()) as { status?: string; message?: string };
+  const result = await parseGasJsonResponse<{ status?: string; message?: string }>(res);
   if (result.status !== 'success') {
     throw new Error(result.message ?? 'ไม่สามารถบันทึกข้อมูลขึ้น Sheets ได้');
   }

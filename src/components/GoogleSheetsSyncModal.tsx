@@ -21,6 +21,7 @@ interface GoogleSheetsSyncModalProps {
   syncStatus: GasSyncStatus;
   lastSyncAt: string | null;
   lastDirection: 'pull' | 'push' | null;
+  syncError?: string | null;
   onClose: () => void;
   onChangeGasUrl: (url: string) => void;
   onToggleAutoSync: (enabled: boolean) => void;
@@ -69,6 +70,7 @@ export function GoogleSheetsSyncModal({
   syncStatus,
   lastSyncAt,
   lastDirection,
+  syncError,
   onClose,
   onChangeGasUrl,
   onToggleAutoSync,
@@ -87,8 +89,12 @@ export function GoogleSheetsSyncModal({
 
   useEffect(() => {
     if (!isOpen) return;
-    setStatus(null);
-  }, [isOpen]);
+    if (syncStatus === 'error' && syncError) {
+      setStatus({ type: 'error', text: `ซิงค์อัตโนมัติล่าสุดไม่สำเร็จ: ${syncError}` });
+    } else {
+      setStatus(null);
+    }
+  }, [isOpen, syncStatus, syncError]);
 
   useEffect(() => {
     if (!isOpen) return;

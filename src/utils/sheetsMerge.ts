@@ -334,11 +334,27 @@ export function mergeSheetsPayloadIntoState(
   next.services = Array.isArray(next.services) ? next.services : [];
   next.odometerLogs = Array.isArray(next.odometerLogs) ? next.odometerLogs : [];
   next.scheduleIntervals = next.scheduleIntervals ?? { ...currentState.scheduleIntervals };
-  next.legalDocuments = Array.isArray(next.legalDocuments)
-    ? next.legalDocuments
-    : Array.isArray(currentState.legalDocuments)
-      ? structuredClone(currentState.legalDocuments)
-      : [];
+
+  const currentLegalDocs = Array.isArray(currentState.legalDocuments)
+    ? currentState.legalDocuments
+    : [];
+  if (Array.isArray(next.legalDocuments)) {
+    next.legalDocuments = next.legalDocuments.map((incomingDoc) => {
+      if (incomingDoc.imageDataUrl) return incomingDoc;
+      const matched = currentLegalDocs.find(
+        (existingDoc) =>
+          existingDoc.id === incomingDoc.id ||
+          (existingDoc.docType === incomingDoc.docType &&
+            existingDoc.title === incomingDoc.title &&
+            existingDoc.policyNumber === incomingDoc.policyNumber)
+      );
+      return matched?.imageDataUrl
+        ? { ...incomingDoc, imageDataUrl: matched.imageDataUrl }
+        : incomingDoc;
+    });
+  } else {
+    next.legalDocuments = structuredClone(currentLegalDocs);
+  }
 
   const previousOdometer = next.vehicle.currentOdometer;
   let highestOdometer = previousOdometer;

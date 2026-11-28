@@ -166,6 +166,38 @@ export function VehicleHero({
                   <Cloud className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                   <span data-testid="cloud-sync-status">กำลังซิงค์ฐานข้อมูล Firestore...</span>
                 </div>
+              ) : cloudSyncStatus === 'error' ? (
+                <div className="flex flex-wrap items-center gap-2 text-red-700 dark:text-red-300 font-medium min-w-0">
+                  <CloudOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span className="truncate" data-testid="cloud-sync-status">
+                    ซิงค์ Firestore ไม่สำเร็จ{cloudUserEmail ? ` (${cloudUserEmail})` : ''}
+                  </span>
+                  <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                    ·
+                  </span>
+                  <button
+                    type="button"
+                    onClick={onConnectCloud}
+                    data-testid="reconnect-firestore-btn"
+                    className="text-blue-700 dark:text-blue-400 hover:text-blue-800 dark:hover:text-blue-300 font-medium whitespace-nowrap cursor-pointer"
+                  >
+                    ลองเชื่อมต่อใหม่
+                  </button>
+                  {cloudUserEmail && (
+                    <>
+                      <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                        ·
+                      </span>
+                      <button
+                        type="button"
+                        onClick={onDisconnectCloud}
+                        className="text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 font-normal whitespace-nowrap cursor-pointer"
+                      >
+                        ออกจากระบบ
+                      </button>
+                    </>
+                  )}
+                </div>
               ) : (
                 <div className="flex flex-wrap items-center gap-2 text-slate-500 dark:text-slate-400">
                   <CloudOff className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 shrink-0" aria-hidden="true" />

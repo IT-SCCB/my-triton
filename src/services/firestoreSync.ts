@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   onSnapshot,
   query,
   serverTimestamp,
@@ -149,6 +150,22 @@ function buildVehicleDocPayload(
   };
 }
 
+const VALID_SERVICE_CATEGORIES: ServiceCategory[] = [
+  'engine_belt',
+  'fluids',
+  'filters',
+  'brakes_tires',
+  'ac_electrical',
+  'other',
+];
+
+function sanitizeServiceCategory(raw: unknown): ServiceCategory {
+  if (typeof raw === 'string' && VALID_SERVICE_CATEGORIES.includes(raw as ServiceCategory)) {
+    return raw as ServiceCategory;
+  }
+  return 'other';
+}
+
 function buildServiceDocPayload(
   userId: string,
   record: ServiceRecord,
@@ -165,7 +182,7 @@ function buildServiceDocPayload(
     vehicleId: DEFAULT_VEHICLE_ID,
     date: sanitizeDateStr(record.date),
     title: clampStr(record.title, 200, 'รายการซ่อมบำรุง'),
-    category: record.category,
+    category: sanitizeServiceCategory(record.category),
     odometer: Math.max(1, Math.min(2_000_000, Math.round(record.odometer || 1))),
     partsCost,
     laborCost,
@@ -673,9 +690,9 @@ export async function fsAddFuelLog(
 
   const vehiclePatch: Record<string, unknown> = {};
   if (options.updateVehicleOdo) {
-    vehiclePatch.currentOdometer = Math.round(entry.odometer);
+    vehiclePatch.currentOdometer = Math.max(1, Math.min(2_000_000, Math.round(entry.odometer || 1)));
     vehiclePatch.lastUpdatedDate = sanitizeDateStr(entry.date);
-    vehiclePatch.lastUpdatedSource = clampStr(`เติมน้ำมัน: ${entry.note}`, 200);
+    vehiclePatch.lastUpdatedSource = clampStr(`เติมน้ำมัน: ${entry.note}`, 200, 'เติมน้ำมัน');
 
     const odoId = `odo-${Date.now()}`;
     const { payload: odoDoc } = buildOdoDocPayload(
@@ -768,7 +785,8 @@ export async function fsDeleteFuelLog(
   userId: string,
   fuelLogId: string
 ): Promise<void> {
-  const path = `users/${userId}/vehicles/${DEFAULT_VEHICLE_ID}/fuelLogs/${fuelLogId}`;
+  const id = sanitizeId(fuelLogId, 'fuel');
+  const path = `users/${userId}/vehicles/${DEFAULT_VEHICLE_ID}/fuelLogs/${id}`;
   try {
     await deleteDoc(doc(db, path));
   } catch (error) {
@@ -786,18 +804,19 @@ export async function fsSaveService(
   const now = serverTimestamp();
 
   if (isEdit) {
-    const servicePath = `${vehiclePath}/services/${record.id}`;
+    const id = sanitizeId(record.id, 'srv');
+    const servicePath = `${vehiclePath}/services/${id}`;
     const partsCost = Math.max(0, Math.min(10_000_000, Number(record.partsCost || 0)));
     const laborCost = Math.max(0, Math.min(10_000_000, Number(record.laborCost || 0)));
     try {
       await updateDoc(doc(db, servicePath), {
         date: sanitizeDateStr(record.date),
         title: clampStr(record.title, 200, 'รายการซ่อมบำรุง'),
-        category: record.category,
-        odometer: Math.max(1, Math.min(2_000_000, Math.round(record.odometer))),
+        category: sanitizeServiceCategory(record.category),
+        odometer: Math.max(1, Math.min(2_000_000, Math.round(record.odometer || 1))),
         partsCost,
         laborCost,
-        totalCost: partsCost + laborCost,
+        totalCost: Math.max(0, Math.min(20_000_000, partsCost + laborCost)),
         intervalKm:
           typeof record.intervalKm === 'number' && record.intervalKm > 0
             ? Math.min(1_000_000, Math.round(record.intervalKm))
@@ -828,9 +847,9 @@ export async function fsSaveService(
 
   if (updateVehicleOdo) {
     batch.update(doc(db, vehiclePath), {
-      currentOdometer: Math.round(record.odometer),
+      currentOdometer: Math.max(1, Math.min(2_000_000, Math.round(record.odometer || 1))),
       lastUpdatedDate: sanitizeDateStr(record.date),
-      lastUpdatedSource: clampStr(`บันทึกเซอร์วิส: ${record.title}`, 200),
+      lastUpdatedSource: clampStr(`บันทึกเซอร์วิส: ${record.title}`, 200, 'บันทึกเซอร์วิสใหม่'),
       updatedAt: now,
     });
     const odoId = `odo-${Date.now()}`;
@@ -862,11 +881,12 @@ export async function fsResetServiceCycle(
   odometer: number,
   revisionNote: string
 ): Promise<void> {
-  const servicePath = `users/${userId}/vehicles/${DEFAULT_VEHICLE_ID}/services/${serviceId}`;
+  const id = sanitizeId(serviceId, 'srv');
+  const servicePath = `users/${userId}/vehicles/${DEFAULT_VEHICLE_ID}/services/${id}`;
   try {
     await updateDoc(doc(db, servicePath), {
       date: sanitizeDateStr(date),
-      odometer: Math.max(1, Math.min(2_000_000, Math.round(odometer))),
+      odometer: Math.max(1, Math.min(2_000_000, Math.round(odometer || 1))),
       revisionNote: clampStr(revisionNote, 500),
       updatedAt: serverTimestamp(),
     });
@@ -879,7 +899,8 @@ export async function fsDeleteService(
   userId: string,
   serviceId: string
 ): Promise<void> {
-  const path = `users/${userId}/vehicles/${DEFAULT_VEHICLE_ID}/services/${serviceId}`;
+  const id = sanitizeId(serviceId, 'srv');
+  const path = `users/${userId}/vehicles/${DEFAULT_VEHICLE_ID}/services/${id}`;
   try {
     await deleteDoc(doc(db, path));
   } catch (error) {
@@ -904,20 +925,40 @@ export async function fsUpdateScheduleIntervals(
 
 export async function fsSyncFullState(
   userId: string,
-  previousState: VehicleMaintenanceState,
+  _previousState: VehicleMaintenanceState,
   nextState: VehicleMaintenanceState
 ): Promise<void> {
   const vehiclePath = `users/${userId}/vehicles/${DEFAULT_VEHICLE_ID}`;
   const now = serverTimestamp();
 
+  // Query actual Firestore subcollections so updates never fail with NOT_FOUND on stale local IDs
+  let remoteServiceIds = new Set<string>();
+  let remoteFuelIds = new Set<string>();
+  let remoteOdoIds = new Set<string>();
+  let remoteLegalIds = new Set<string>();
+  try {
+    const [srvSnap, fuelSnap, odoSnap, legalSnap] = await Promise.all([
+      getDocs(query(collection(db, `${vehiclePath}/services`), where('ownerId', '==', userId))),
+      getDocs(query(collection(db, `${vehiclePath}/fuelLogs`), where('ownerId', '==', userId))),
+      getDocs(query(collection(db, `${vehiclePath}/odometerLogs`), where('ownerId', '==', userId))),
+      getDocs(query(collection(db, `${vehiclePath}/legalDocuments`), where('ownerId', '==', userId))),
+    ]);
+    remoteServiceIds = new Set(srvSnap.docs.map((d) => d.id));
+    remoteFuelIds = new Set(fuelSnap.docs.map((d) => d.id));
+    remoteOdoIds = new Set(odoSnap.docs.map((d) => d.id));
+    remoteLegalIds = new Set(legalSnap.docs.map((d) => d.id));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, vehiclePath);
+  }
+
   const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
 
   ops.push((batch) => {
     batch.update(doc(db, vehiclePath), {
-      currentOdometer: Math.max(1, Math.round(nextState.vehicle.currentOdometer)),
+      currentOdometer: Math.max(1, Math.min(2_000_000, Math.round(nextState.vehicle.currentOdometer || 1))),
       lastUpdatedDate: sanitizeDateStr(nextState.vehicle.lastUpdatedDate),
       lastUpdatedSource: clampStr(nextState.vehicle.lastUpdatedSource, 200, 'ซิงค์ข้อมูล'),
-      fuelPercent: Math.max(0, Math.min(100, Math.round(nextState.vehicle.fuelPercent))),
+      fuelPercent: Math.max(0, Math.min(100, Math.round(nextState.vehicle.fuelPercent ?? 55))),
       scheduleIntervals: sanitizeScheduleIntervals(nextState.scheduleIntervals),
       nickname: clampStr(nextState.vehicle.nickname, 80, 'อ้วนพี'),
       make: clampStr(nextState.vehicle.make, 80, 'Mitsubishi'),
@@ -935,30 +976,32 @@ export async function fsSyncFullState(
   });
 
   const nextServiceIds = new Set(nextState.services.map((s) => sanitizeId(s.id, 'srv')));
-  const prevServiceIds = new Set(previousState.services.map((s) => sanitizeId(s.id, 'srv')));
-  for (const prevId of prevServiceIds) {
-    if (!nextServiceIds.has(prevId)) {
-      ops.push((batch) => batch.delete(doc(db, `${vehiclePath}/services/${prevId}`)));
+  for (const existingId of remoteServiceIds) {
+    if (!nextServiceIds.has(existingId)) {
+      ops.push((batch) => batch.delete(doc(db, `${vehiclePath}/services/${existingId}`)));
     }
   }
   for (const s of nextState.services) {
     const id = sanitizeId(s.id, 'srv');
-    if (prevServiceIds.has(id)) {
-      const partsCost = Math.max(0, Number(s.partsCost || 0));
-      const laborCost = Math.max(0, Number(s.laborCost || 0));
+    if (remoteServiceIds.has(id)) {
+      const partsCost = Math.max(0, Math.min(10_000_000, Number(s.partsCost || 0)));
+      const laborCost = Math.max(0, Math.min(10_000_000, Number(s.laborCost || 0)));
       ops.push((batch) =>
         batch.update(doc(db, `${vehiclePath}/services/${id}`), {
           date: sanitizeDateStr(s.date),
           title: clampStr(s.title, 200, 'รายการซ่อมบำรุง'),
-          category: s.category,
-          odometer: Math.max(1, Math.round(s.odometer)),
+          category: sanitizeServiceCategory(s.category),
+          odometer: Math.max(1, Math.min(2_000_000, Math.round(s.odometer || 1))),
           partsCost,
           laborCost,
-          totalCost: partsCost + laborCost,
-          intervalKm: typeof s.intervalKm === 'number' && s.intervalKm > 0 ? Math.round(s.intervalKm) : null,
+          totalCost: Math.max(0, Math.min(20_000_000, partsCost + laborCost)),
+          intervalKm:
+            typeof s.intervalKm === 'number' && s.intervalKm > 0
+              ? Math.min(1_000_000, Math.round(s.intervalKm))
+              : null,
           intervalMonths:
             typeof s.intervalMonths === 'number' && s.intervalMonths > 0
-              ? Math.round(s.intervalMonths)
+              ? Math.min(600, Math.round(s.intervalMonths))
               : null,
           scheduleKey: s.scheduleKey ?? null,
           notes: clampStr(s.notes, 1000, ''),
@@ -973,24 +1016,23 @@ export async function fsSyncFullState(
   }
 
   const nextFuelIds = new Set(nextState.fuelLogs.map((f) => sanitizeId(f.id, 'fuel')));
-  const prevFuelIds = new Set(previousState.fuelLogs.map((f) => sanitizeId(f.id, 'fuel')));
-  for (const prevId of prevFuelIds) {
-    if (!nextFuelIds.has(prevId)) {
-      ops.push((batch) => batch.delete(doc(db, `${vehiclePath}/fuelLogs/${prevId}`)));
+  for (const existingId of remoteFuelIds) {
+    if (!nextFuelIds.has(existingId)) {
+      ops.push((batch) => batch.delete(doc(db, `${vehiclePath}/fuelLogs/${existingId}`)));
     }
   }
   for (const f of nextState.fuelLogs) {
     const id = sanitizeId(f.id, 'fuel');
-    if (prevFuelIds.has(id)) {
+    if (remoteFuelIds.has(id)) {
       ops.push((batch) =>
         batch.update(doc(db, `${vehiclePath}/fuelLogs/${id}`), {
           date: sanitizeDateStr(f.date),
-          odometer: Math.max(1, Math.round(f.odometer)),
-          distance: Math.max(0, Number(f.distance || 0)),
-          amount: Math.max(0.01, Number(f.amount || 1)),
-          liters: Math.max(0.001, Number(f.liters || 1)),
-          pricePerLiter: Math.max(0, Number(f.pricePerLiter || 0)),
-          kml: Math.max(0, Number(f.kml || 0)),
+          odometer: Math.max(1, Math.min(2_000_000, Math.round(f.odometer || 1))),
+          distance: Math.max(0, Math.min(500_000, Number(f.distance || 0))),
+          amount: Math.max(0.01, Math.min(1_000_000, Number(f.amount || 1))),
+          liters: Math.max(0.001, Math.min(10_000, Number(f.liters || 1))),
+          pricePerLiter: Math.max(0, Math.min(10_000, Number(f.pricePerLiter || 0))),
+          kml: Math.max(0, Math.min(500, Number(f.kml || 0))),
           note: clampStr(f.note, 300, 'เติมน้ำมันดีเซล'),
           updatedAt: now,
         })
@@ -1002,19 +1044,18 @@ export async function fsSyncFullState(
   }
 
   const nextOdoIds = new Set(nextState.odometerLogs.map((o) => sanitizeId(o.id, 'odo')));
-  const prevOdoIds = new Set(previousState.odometerLogs.map((o) => sanitizeId(o.id, 'odo')));
-  for (const prevId of prevOdoIds) {
-    if (!nextOdoIds.has(prevId)) {
-      ops.push((batch) => batch.delete(doc(db, `${vehiclePath}/odometerLogs/${prevId}`)));
+  for (const existingId of remoteOdoIds) {
+    if (!nextOdoIds.has(existingId)) {
+      ops.push((batch) => batch.delete(doc(db, `${vehiclePath}/odometerLogs/${existingId}`)));
     }
   }
   for (const o of nextState.odometerLogs) {
     const id = sanitizeId(o.id, 'odo');
-    if (prevOdoIds.has(id)) {
+    if (remoteOdoIds.has(id)) {
       ops.push((batch) =>
         batch.update(doc(db, `${vehiclePath}/odometerLogs/${id}`), {
           date: sanitizeDateStr(o.date),
-          odometer: Math.max(1, Math.round(o.odometer)),
+          odometer: Math.max(1, Math.min(2_000_000, Math.round(o.odometer || 1))),
           source: clampStr(o.source, 200, 'ซิงค์ข้อมูล'),
           note: o.note?.trim() ? clampStr(o.note, 500) : null,
           updatedAt: now,
@@ -1027,17 +1068,15 @@ export async function fsSyncFullState(
   }
 
   const nextLegalDocs = nextState.legalDocuments ?? [];
-  const prevLegalDocs = previousState.legalDocuments ?? [];
   const nextLegalIds = new Set(nextLegalDocs.map((d) => sanitizeId(d.id, 'doc')));
-  const prevLegalIds = new Set(prevLegalDocs.map((d) => sanitizeId(d.id, 'doc')));
-  for (const prevId of prevLegalIds) {
-    if (!nextLegalIds.has(prevId)) {
-      ops.push((batch) => batch.delete(doc(db, `${vehiclePath}/legalDocuments/${prevId}`)));
+  for (const existingId of remoteLegalIds) {
+    if (!nextLegalIds.has(existingId)) {
+      ops.push((batch) => batch.delete(doc(db, `${vehiclePath}/legalDocuments/${existingId}`)));
     }
   }
   for (const item of nextLegalDocs) {
     const id = sanitizeId(item.id, 'doc');
-    if (prevLegalIds.has(id)) {
+    if (remoteLegalIds.has(id)) {
       ops.push((batch) =>
         batch.update(doc(db, `${vehiclePath}/legalDocuments/${id}`), {
           docType: sanitizeLegalDocType(item.docType),

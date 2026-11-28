@@ -147,8 +147,21 @@ function formatCloudErrorMessage(err: unknown): string {
     const upgradeUrl = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`;
     return `โควต้าการใช้งาน Firestore ฟรีรายวันเต็มแล้ว (จะรีเซ็ตในวันถัดไป) สามารถอัปเกรดได้ที่ ${upgradeUrl}`;
   }
-  if (raw.includes('Missing or insufficient permissions')) {
-    return 'ไม่มีสิทธิ์เข้าถึงข้อมูล Firestore กรุณาตรวจสอบว่าบัญชี Google ของคุณยืนยันอีเมลแล้วและลองเข้าสู่ระบบใหม่';
+  if (raw.includes('Missing or insufficient permissions') || raw.includes('permission-denied')) {
+    return 'ไม่มีสิทธิ์เข้าถึงข้อมูล Firestore (ตรวจสอบว่าได้อัปเดต Firestore Rules ล่าสุดแล้ว และบัญชี Google ยืนยันอีเมลแล้ว)';
+  }
+  if (raw.includes('auth/unauthorized-domain')) {
+    const host = typeof window !== 'undefined' ? window.location.hostname : 'โดเมนนี้';
+    return `โดเมน ${host} ยังไม่ได้รับอนุญาตใน Firebase Authentication (Authorized domains)`;
+  }
+  if (raw.includes('auth/popup-blocked')) {
+    return 'เบราว์เซอร์บล็อกหน้าต่างล็อกอิน Google กรุณาอนุญาต Pop-up แล้วลองใหม่อีกครั้ง';
+  }
+  if (raw.includes('auth/popup-closed-by-user')) {
+    return 'ปิดหน้าต่างล็อกอินก่อนดำเนินการเสร็จสิ้น';
+  }
+  if (raw.includes('NOT_FOUND') || raw.includes('No document to update')) {
+    return 'ไม่พบเอกสารเดิมใน Firestore ระบบได้บันทึกในเครื่องไว้ให้แล้ว กรุณาลองซิงค์ใหม่อีกครั้ง';
   }
   return 'ไม่สามารถเชื่อมต่อ Firestore ได้ในขณะนี้ (ระบบยังคงบันทึกข้อมูลในเครื่องให้ตามปกติ)';
 }
@@ -501,10 +514,8 @@ export default function App() {
     try {
       await googleSignIn();
     } catch (err) {
-      setCloudSyncStatus('local');
-      setCloudSyncError(
-        err instanceof Error ? err.message : 'ไม่สามารถเข้าสู่ระบบด้วย Google ได้'
-      );
+      setCloudSyncStatus('error');
+      setCloudSyncError(formatCloudErrorMessage(err));
     }
   }
 
@@ -1069,8 +1080,11 @@ export default function App() {
         body: JSON.stringify(cloudPayload),
       });
       if (!res.ok) {
-        const err = (await res.json()) as { error?: string };
-        throw new Error(err.error ?? 'นำเข้าข้อมูลไม่สำเร็จ');
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        if (res.status === 400 && err.error) {
+          throw new Error(err.error);
+        }
+        throw new ServerUnavailableError();
       }
       next = (await res.json()) as VehicleMaintenanceState;
     } catch (err) {
@@ -1752,6 +1766,7 @@ export default function App() {
         syncStatus={gasSyncStatus}
         lastSyncAt={gasLastSyncAt}
         lastDirection={gasLastDirection}
+        syncError={gasSyncError}
         onClose={() => setSyncModalOpen(false)}
         onChangeGasUrl={handleChangeGasUrl}
         onToggleAutoSync={handleToggleGasAutoSync}
