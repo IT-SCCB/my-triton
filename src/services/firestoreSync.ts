@@ -236,6 +236,20 @@ function buildFuelDocPayload(
     liters: Math.max(0.001, Math.min(10_000, Number(entry.liters || 1))),
     pricePerLiter: Math.max(0, Math.min(10_000, Number(entry.pricePerLiter || 0))),
     kml: Math.max(0, Math.min(500, Number(entry.kml || 0))),
+    ...(entry.fuelPercent !== undefined && entry.fuelPercent !== null
+      ? {
+          fuelPercent: Math.max(0, Math.min(100, Number(entry.fuelPercent))),
+        }
+      : {}),
+    ...(entry.fuelLitersRemaining !== undefined &&
+    entry.fuelLitersRemaining !== null
+      ? {
+          fuelLitersRemaining: Math.max(
+            0,
+            Math.min(200, Number(entry.fuelLitersRemaining))
+          ),
+        }
+      : {}),
     note: clampStr(entry.note, 300, 'เติมน้ำมันดีเซล'),
     createdAt: timestamps.createdAt,
     updatedAt: timestamps.updatedAt,
@@ -533,6 +547,13 @@ export function ensureSeededAndSubscribeToVehicle(
               liters: Number(d.liters ?? 0),
               pricePerLiter: Number(d.pricePerLiter ?? 0),
               kml: Number(d.kml ?? d.kmPerLiter ?? 0),
+              ...(d.fuelPercent !== undefined && d.fuelPercent !== null
+                ? { fuelPercent: Number(d.fuelPercent) }
+                : {}),
+              ...(d.fuelLitersRemaining !== undefined &&
+              d.fuelLitersRemaining !== null
+                ? { fuelLitersRemaining: Number(d.fuelLitersRemaining) }
+                : {}),
               note: String(d.note ?? ''),
             };
           });

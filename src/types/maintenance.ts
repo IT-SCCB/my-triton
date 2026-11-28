@@ -50,6 +50,10 @@ export interface FuelLogEntry {
   pricePerLiter: number;
   kml: number;
   kmPerLiter?: number;
+  /** ระดับน้ำมันหลังเติม (0–100%) — มาจากฟอร์มเติมน้ำมันหรือคอลัมน์ fuelPct ของชีต */
+  fuelPercent?: number;
+  /** น้ำมันคงเหลือหลังเติม (ลิตร) — มาจากคอลัมน์ fuelLiters ของชีต หรือคำนวณจาก fuelPercent × ความจุถัง */
+  fuelLitersRemaining?: number;
   note: string;
 }
 

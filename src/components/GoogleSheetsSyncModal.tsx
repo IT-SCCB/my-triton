@@ -1,18 +1,24 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Check,
   CheckCircle2,
   CloudDownload,
   CloudUpload,
   Copy,
+  FileUp,
   RefreshCw,
   X,
 } from 'lucide-react';
+import type { ChangeEvent } from 'react';
 import {
   DEFAULT_GAS_WEBHOOK_URL,
   formatLastSyncBadgeTime,
   type GasSyncStatus,
 } from '../services/googleSheetsSync';
+import {
+  parseDriveTextDeterministic,
+  type ImportedVehiclePatch,
+} from '../utils/driveParser';
 
 interface GoogleSheetsSyncModalProps {
   isOpen: boolean;
@@ -29,6 +35,7 @@ interface GoogleSheetsSyncModalProps {
     direction: 'push' | 'pull',
     urlOverride?: string
   ) => Promise<{ ok: boolean; message: string }>;
+  onApplyPatch?: (patch: ImportedVehiclePatch) => Promise<void>;
 }
 
 const GAS_SCRIPT_CODE = `// Google Apps Script สำหรับ "อ้วนพี" (Mitsubishi Triton 2012)
@@ -75,6 +82,7 @@ export function GoogleSheetsSyncModal({
   onChangeGasUrl,
   onToggleAutoSync,
   onManualSync,
+  onApplyPatch,
 }: GoogleSheetsSyncModalProps) {
   const [urlInput, setUrlInput] = useState(gasUrl);
   const [status, setStatus] = useState<{ type: 'info' | 'success' | 'error'; text: string } | null>(
@@ -82,17 +90,23 @@ export function GoogleSheetsSyncModal({
   );
   const [copied, setCopied] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const prevOpenRef = useRef(false);
+  const fileImportInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setUrlInput(gasUrl);
   }, [gasUrl]);
 
   useEffect(() => {
+    const justOpened = isOpen && !prevOpenRef.current;
+    prevOpenRef.current = isOpen;
     if (!isOpen) return;
-    if (syncStatus === 'error' && syncError) {
-      setStatus({ type: 'error', text: `ซิงค์อัตโนมัติล่าสุดไม่สำเร็จ: ${syncError}` });
-    } else {
-      setStatus(null);
+    if (justOpened) {
+      if (syncStatus === 'error' && syncError) {
+        setStatus({ type: 'error', text: `ซิงค์อัตโนมัติล่าสุดไม่สำเร็จ: ${syncError}` });
+      } else {
+        setStatus(null);
+      }
     }
   }, [isOpen, syncStatus, syncError]);
 
@@ -148,6 +162,44 @@ export function GoogleSheetsSyncModal({
       text: result.message,
     });
     setSyncing(false);
+  }
+
+  async function handleImportSheetFile(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !onApplyPatch) return;
+
+    setSyncing(true);
+    setStatus({
+      type: 'info',
+      text: `กำลังอ่านข้อมูลจากไฟล์ "${file.name}"...`,
+    });
+    try {
+      const text = await file.text();
+      const patch = parseDriveTextDeterministic(text, file.name);
+      if (!patch) {
+        setStatus({
+          type: 'error',
+          text: 'ไม่พบข้อมูลเลขไมล์ ระดับน้ำมัน หรือ JSON ที่รองรับในไฟล์นี้ (รองรับ CSV แดชบอร์ด Google Sheets และไฟล์ JSON)',
+        });
+        return;
+      }
+      await onApplyPatch(patch);
+      setStatus({
+        type: 'success',
+        text: patch.summary,
+      });
+    } catch (err) {
+      setStatus({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? `นำเข้าไฟล์ไม่สำเร็จ: ${err.message}`
+            : 'นำเข้าไฟล์ไม่สำเร็จ',
+      });
+    } finally {
+      setSyncing(false);
+    }
   }
 
   const formattedLastSync = lastSyncAt ? formatLastSyncBadgeTime(lastSyncAt) : '';
@@ -283,27 +335,49 @@ export function GoogleSheetsSyncModal({
           )}
 
           <div className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-2">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
                 โค้ด Google Apps Script (เลขไมล์ตั้งต้น 233,589 กม.)
               </span>
-              <button
-                type="button"
-                onClick={handleCopyCode}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-medium cursor-pointer"
-              >
-                {copied ? (
+              <div className="flex items-center gap-2">
+                {onApplyPatch && (
                   <>
-                    <Check className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
-                    <span>คัดลอกแล้ว</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>คัดลอกโค้ด</span>
+                    <input
+                      ref={fileImportInputRef}
+                      type="file"
+                      accept=".csv,.json,.txt,text/csv,application/json"
+                      onChange={handleImportSheetFile}
+                      className="sr-only"
+                    />
+                    <button
+                      type="button"
+                      disabled={syncing}
+                      onClick={() => fileImportInputRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white hover:bg-slate-50 dark:bg-slate-900 dark:hover:bg-slate-800 disabled:opacity-60 text-slate-800 dark:text-slate-200 text-xs font-medium cursor-pointer"
+                    >
+                      <FileUp className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>นำเข้า CSV / JSON</span>
+                    </button>
                   </>
                 )}
-              </button>
+                <button
+                  type="button"
+                  onClick={handleCopyCode}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-medium cursor-pointer"
+                >
+                  {copied ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
+                      <span>คัดลอกแล้ว</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>คัดลอกโค้ด</span>
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
 
             <pre className="bg-slate-900 dark:bg-slate-950 dark:border dark:border-slate-800 text-slate-200 p-4 rounded-lg text-[11px] font-mono overflow-x-auto leading-relaxed">

@@ -96,13 +96,25 @@ export function isValidGasWebhookUrl(url: string): boolean {
 
 const GAS_FETCH_TIMEOUT_MS = 20000;
 
-function assertUsableGasUrl(trimmed: string): void {
+export function assertUsableGasUrl(trimmed: string): void {
   if (!isValidGasWebhookUrl(trimmed)) {
     throw new Error('URL ของ Google Apps Script Web App ไม่ถูกต้อง');
   }
-  if (trimmed.includes('script.google.com') && trimmed.endsWith('/edit')) {
+  const parsed = new URL(trimmed);
+  if (parsed.hostname.includes('docs.google.com') && parsed.pathname.includes('/spreadsheets')) {
+    throw new Error(
+      'ลิงก์นี้เป็นลิงก์ไฟล์ Google Sheets ไม่ใช่ลิงก์ Google Apps Script Web App กรุณาเปิด Extensions > Apps Script > Deploy แล้วคัดลอกลิงก์ที่ลงท้ายด้วย /exec'
+    );
+  }
+  const pathname = parsed.pathname;
+  if (trimmed.includes('script.google.com') && pathname.endsWith('/edit')) {
     throw new Error(
       'ลิงก์นี้เป็นหน้าแก้ไขสคริปต์ (/edit) กรุณา Deploy เป็น Web App แล้วใช้ลิงก์ลงท้ายด้วย /exec'
+    );
+  }
+  if (trimmed.includes('script.google.com') && pathname.endsWith('/dev')) {
+    throw new Error(
+      'ลิงก์นี้เป็นลิงก์ทดสอบ (/dev) ซึ่งติดสิทธิ์ล็อกอิน Google กรุณาใช้ลิงก์ Deploy จริงที่ลงท้ายด้วย /exec และตั้งสิทธิ์เป็น "ทุกคน / Anyone"'
     );
   }
 }

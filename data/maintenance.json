@@ -7,10 +7,10 @@
     "engineSpec": "2.5 DI-D",
     "year": 2012,
     "tankCapacityLiters": 75,
-    "fuelPercent": 55,
-    "currentOdometer": 233850,
-    "lastUpdatedDate": "2026-11-15",
-    "lastUpdatedSource": "อัปเดตผ่านเว็บลิงก์",
+    "fuelPercent": 45,
+    "currentOdometer": 235087,
+    "lastUpdatedDate": "2026-11-27",
+    "lastUpdatedSource": "Google Sheets (รีเซ็ต TRIP เป็น 0.0 แล้ว)",
     "imageUrl": "/images/triton_2012_pickup_1794729642461.jpg"
   },
   "scheduleIntervals": {
@@ -129,6 +129,13 @@
     }
   ],
   "odometerLogs": [
+    {
+      "id": "odo-20261127-sheets",
+      "date": "2026-11-27",
+      "odometer": 235087,
+      "source": "Google Sheets (อัปเดตล่าสุด)",
+      "note": "รีเซ็ต TRIP เป็น 0.0 แล้ว · ระดับน้ำมัน 45.0% (33.75 ลิตร)"
+    },
     {
       "id": "odo-20261115-weblink",
       "date": "2026-11-15",

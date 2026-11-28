@@ -2,15 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SEED_VEHICLE_STATE } from '../data/seedData';
 import {
+  findLatestFuelLog,
   mergeSheetsPayloadIntoState,
   normalizeLegacyGasPayload,
   normalizeSheetDateToIso,
+  parseFuelPercentValue,
 } from '../utils/sheetsMerge';
 import { buildGasSyncPayload } from '../utils/maintenance';
 import {
   formatLastSyncBadgeTime,
   hasImportableSheetsPayload,
   isValidGasWebhookUrl,
+  pushToGoogleSheets,
 } from './googleSheetsSync';
 
 test('isValidGasWebhookUrl validates http/https GAS URLs and rejects invalid values', () => {
@@ -190,6 +193,8 @@ test('normalizeLegacyGasPayload maps GAS array rows to sheet objects', () => {
     liters: 35.768,
     kml: 5.28,
     note: 'บางจาก กม.22 (ดีเซล B20)',
+    fuelPercent: undefined,
+    fuelLitersRemaining: undefined,
   });
   assert.deepEqual(normalized.sheetMaintenanceLogs[0], {
     isoDate: '2026-09-14T07:00:00.000Z',
@@ -296,4 +301,165 @@ test('buildGasSyncPayload strips oversized legal document images to stay under G
   const merged = mergeSheetsPayloadIntoState(stateWithPhoto, { fullState: payload.fullState });
   assert.equal(merged.state.legalDocuments?.length, 1);
   assert.equal(merged.state.legalDocuments?.[0]?.imageDataUrl, largePhoto);
+});
+
+const GAS_TEST_URL = 'https://script.google.com/macros/s/AKfycbx123/exec';
+
+function gasSuccessResponse() {
+  return {
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify({ status: 'success' }),
+  };
+}
+
+function timeoutError(): Error {
+  return Object.assign(new Error('The operation was aborted'), { name: 'AbortError' });
+}
+
+test('pushToGoogleSheets retries once after a timeout and then succeeds', async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  (globalThis as unknown as { fetch: unknown }).fetch = async () => {
+    calls += 1;
+    if (calls === 1) throw timeoutError();
+    return gasSuccessResponse();
+  };
+  try {
+    await pushToGoogleSheets(GAS_TEST_URL, SEED_VEHICLE_STATE);
+    assert.equal(calls, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('pushToGoogleSheets does not retry when Apps Script itself rejects the payload', async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  (globalThis as unknown as { fetch: unknown }).fetch = async () => {
+    calls += 1;
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({ status: 'error', message: 'เขียนชีตไม่สำเร็จ' }),
+    };
+  };
+  try {
+    await assert.rejects(
+      pushToGoogleSheets(GAS_TEST_URL, SEED_VEHICLE_STATE),
+      /เขียนชีตไม่สำเร็จ/
+    );
+    assert.equal(calls, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('pushToGoogleSheets gives up after one retry on repeated timeouts', async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  (globalThis as unknown as { fetch: unknown }).fetch = async () => {
+    calls += 1;
+    throw timeoutError();
+  };
+  try {
+    await assert.rejects(
+      pushToGoogleSheets(GAS_TEST_URL, SEED_VEHICLE_STATE),
+      /หมดเวลาเชื่อมต่อ Google Sheets/
+    );
+    assert.equal(calls, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('parseFuelPercentValue accepts fractions, percents and percent strings', () => {
+  assert.equal(parseFuelPercentValue(0.45), 45);
+  assert.equal(parseFuelPercentValue(45), 45);
+  assert.equal(parseFuelPercentValue('45%'), 45);
+  assert.equal(parseFuelPercentValue('0.45'), 45);
+  assert.equal(parseFuelPercentValue(0), 0);
+  assert.equal(parseFuelPercentValue(''), undefined);
+  assert.equal(parseFuelPercentValue(null), undefined);
+  assert.equal(parseFuelPercentValue(undefined), undefined);
+  assert.equal(parseFuelPercentValue(150), undefined);
+  assert.equal(parseFuelPercentValue('abc'), undefined);
+});
+
+test('normalizeLegacyGasPayload reads fuel level columns (fuelPct + fuelLiters)', () => {
+  const normalized = normalizeLegacyGasPayload({
+    status: 'success',
+    fuelLogs: [
+      // แถวจริงจากชีต 27 พ.ย. 2569: คอลัมน์ 8 = 0.45, คอลัมน์ 9 = 33.75 ลิตร
+      ['2026-11-27T08:00:00.000Z', 235087, 551, 500, 32.95, 15.175, 11.19, 3.002, 0.45, 33.75, 'ตำบล ศีรษะจรเข้ใหญ่ - บางจาก กม.22 (ดีเซล B20)'],
+      // แถวเก่าไม่มีระดับน้ำมัน
+      ['2026-11-09T08:00:00.000Z', 233850, 189, 0, 33.55, 35.768, 5.28, 0, '', '', 'บางจาก กม.22 (ดีเซล B20)'],
+    ],
+    maintenanceLogs: [],
+  });
+  assert.ok(normalized);
+  assert.equal(normalized.sheetFuelLogs[0].fuelPercent, 45);
+  assert.equal(normalized.sheetFuelLogs[0].fuelLitersRemaining, 33.75);
+  assert.equal(normalized.sheetFuelLogs[1].fuelPercent, undefined);
+  assert.equal(normalized.sheetFuelLogs[1].fuelLitersRemaining, undefined);
+});
+
+const RECENT_FUEL_ROWS_PAYLOAD = {
+  status: 'success',
+  fuelLogs: [
+    ['2026-11-20T07:00:00.000Z', 234232, 382, 1000, 33.55, 29.806, 9.69, 3.461, 0.73, 54.98, 'ตำบล ศีรษะจรเข้ใหญ่ - บางจาก กม.22'],
+    ['2026-11-22T07:00:00.000Z', 234536, 304, 1200, 33.6, 35.714, 13.28, 2.527, 0.9, 67.8, 'ตำบล บางวัว - ESSO'],
+    ['2026-11-27T08:00:00.000Z', 235087, 551, 500, 32.95, 15.175, 11.19, 3.002, 0.45, 33.75, 'ตำบล ศีรษะจรเข้ใหญ่ - บางจาก กม.22 (ดีเซล B20)'],
+  ],
+  maintenanceLogs: [],
+};
+
+test('mergeSheetsPayloadIntoState updates the fuel gauge from the newest fill', () => {
+  // seed เกจ 55% — รอบล่าสุด 27 พ.ย. มีระดับ 45% เกจต้องตามเป็น 45%
+  const result = mergeSheetsPayloadIntoState(
+    SEED_VEHICLE_STATE,
+    RECENT_FUEL_ROWS_PAYLOAD
+  );
+  assert.equal(result.addedFuelCount, 3);
+  assert.equal(result.state.vehicle.fuelPercent, 45);
+  const latest = findLatestFuelLog(result.state.fuelLogs);
+  assert.ok(latest);
+  assert.equal(latest.odometer, 235087);
+  assert.equal(latest.fuelPercent, 45);
+  assert.equal(latest.fuelLitersRemaining, 33.75);
+});
+
+test('mergeSheetsPayloadIntoState keeps a manually adjusted gauge when the newest fill is unchanged', () => {
+  const first = mergeSheetsPayloadIntoState(
+    SEED_VEHICLE_STATE,
+    RECENT_FUEL_ROWS_PAYLOAD
+  );
+  assert.equal(first.state.vehicle.fuelPercent, 45);
+  // พีปรับเกจมือเป็น 40% หลังขับไปแล้ว ดึงซ้ำต้องไม่เด้งกลับไป 45%
+  const manualState = {
+    ...first.state,
+    vehicle: { ...first.state.vehicle, fuelPercent: 40 },
+  };
+  const second = mergeSheetsPayloadIntoState(manualState, RECENT_FUEL_ROWS_PAYLOAD);
+  assert.equal(second.addedFuelCount, 0);
+  assert.equal(second.state.vehicle.fuelPercent, 40);
+});
+
+test('mergeSheetsPayloadIntoState keeps the gauge when the newest fill has no fuel level', () => {
+  const first = mergeSheetsPayloadIntoState(
+    SEED_VEHICLE_STATE,
+    RECENT_FUEL_ROWS_PAYLOAD
+  );
+  assert.equal(first.state.vehicle.fuelPercent, 45);
+  // รอบใหม่ 28 พ.ย. ไม่มีระดับน้ำมัน — เกจต้องคง 45% ไว้
+  const second = mergeSheetsPayloadIntoState(first.state, {
+    status: 'success',
+    fuelLogs: [
+      ['2026-11-28T07:00:00.000Z', 235300, 213, 700, 33.0, 21.0, 10.14, 0, '', '', 'บางจาก กม.22'],
+    ],
+    maintenanceLogs: [],
+  });
+  assert.equal(second.addedFuelCount, 1);
+  assert.equal(second.state.vehicle.fuelPercent, 45);
 });

@@ -170,6 +170,48 @@ export interface NormalizedLegacyGasPayload {
  * แถวซ่อม: [วันที่ ISO, รายการ, เลขไมล์, รอบระยะ กม., ค่าใช้จ่ายรวม, เลขไมล์รอบถัดไป, กม.คงเหลือ, สถานะ, หมายเหตุ]
  * ยอดเงินของแถวน้ำมันไม่ได้อยู่ใน array — merge จะคำนวณจาก ลิตร × ราคา/ลิตร เอง
  */
+/**
+ * แปลงค่าระดับน้ำมันจากชีตเป็นเปอร์เซ็นต์ 0–100:
+ * - ตัวเลข 0–1 = สัดส่วน (0.45 → 45), ตัวเลข 1–100 = เปอร์เซ็นต์ตรงตัว
+ * - ข้อความ "45%" / "0.45" แปลงแบบเดียวกัน, ค่าว่าง/นอกช่วง → undefined
+ */
+export function parseFuelPercentValue(raw: unknown): number | undefined {
+  if (raw === null || raw === undefined || raw === '') return undefined;
+  let value: number;
+  if (typeof raw === 'number') {
+    value = raw;
+  } else if (typeof raw === 'string') {
+    const text = raw.trim().replace(/%$/, '').trim();
+    if (text === '') return undefined;
+    value = Number(text);
+  } else {
+    return undefined;
+  }
+  if (!Number.isFinite(value) || value < 0 || value > 100) return undefined;
+  if (value > 0 && value <= 1) return Number((value * 100).toFixed(2));
+  return value;
+}
+
+/** รอบเติมน้ำมันล่าสุด (วันที่มากสุด, เสมอกันใช้เลขไมล์มากสุด) */
+export function findLatestFuelLog(
+  logs: FuelLogEntry[]
+): FuelLogEntry | undefined {
+  let latest: FuelLogEntry | undefined;
+  for (const log of logs) {
+    if (!latest) {
+      latest = log;
+      continue;
+    }
+    if (
+      log.date > latest.date ||
+      (log.date === latest.date && log.odometer > latest.odometer)
+    ) {
+      latest = log;
+    }
+  }
+  return latest;
+}
+
 export function normalizeLegacyGasPayload(
   cloudPayload: unknown
 ): NormalizedLegacyGasPayload | null {
@@ -188,15 +230,24 @@ export function normalizeLegacyGasPayload(
   return {
     sheetFuelLogs: fuelRows
       .filter((row): row is unknown[] => Array.isArray(row))
-      .map((row) => ({
-        isoDate: row[0],
-        odometer: row[1],
-        distance: row[2],
-        pricePerLiter: row[4],
-        liters: row[5],
-        kml: row[6],
-        note: row[10],
-      })),
+      .map((row) => {
+        const litersRemaining = parseFlexibleNumber(row[9]);
+        return {
+          isoDate: row[0],
+          odometer: row[1],
+          distance: row[2],
+          pricePerLiter: row[4],
+          liters: row[5],
+          kml: row[6],
+          note: row[10],
+          // คอลัมน์ 8 = ระดับน้ำมันหลังเติม (0.45 หรือ "45%"), คอลัมน์ 9 = ลิตรคงเหลือ
+          fuelPercent: parseFuelPercentValue(row[8]),
+          fuelLitersRemaining:
+            litersRemaining > 0
+              ? Number(litersRemaining.toFixed(2))
+              : undefined,
+        };
+      }),
     sheetMaintenanceLogs: maintenanceRows
       .filter((row): row is unknown[] => Array.isArray(row))
       .map((row) => ({
@@ -431,6 +482,13 @@ export function mergeSheetsPayloadIntoState(
       );
       if (isDuplicate) continue;
 
+      const sheetFuelPercent = parseFuelPercentValue(
+        item.fuelPercent ?? item.fuelPct ?? item.fuelLevel ?? item['ระดับน้ำมัน']
+      );
+      const sheetFuelLiters = parseFlexibleNumber(
+        item.fuelLitersRemaining ?? item.fuelLiters ?? item.remainingLiters
+      );
+
       next.fuelLogs.push({
         id: incomingId || `fuel-sheet-${nowStamp}-${i}`,
         date,
@@ -441,6 +499,9 @@ export function mergeSheetsPayloadIntoState(
         pricePerLiter: Number(pricePerLiter.toFixed(2)),
         kml,
         note,
+        fuelPercent: sheetFuelPercent,
+        fuelLitersRemaining:
+          sheetFuelLiters > 0 ? Number(sheetFuelLiters.toFixed(2)) : undefined,
       });
       addedFuelCount += 1;
 
@@ -586,6 +647,24 @@ export function mergeSheetsPayloadIntoState(
   });
   if (reconciled.changedLogs.length > 0) {
     next.fuelLogs = reconciled.logs;
+  }
+
+  // เกจน้ำมันตามรอบเติมล่าสุด: อัปเดตเฉพาะเมื่อรอบล่าสุดเปลี่ยน (รอบใหม่มา หรือ
+  // ระดับของรอบล่าสุดเปลี่ยน) — ถ้ารอบล่าสุดเหมือนเดิม ปล่อยเกจที่พีปรับมือไว้ตามเดิม
+  const prevLatestLog = findLatestFuelLog(currentState.fuelLogs);
+  const nextLatestLog = findLatestFuelLog(next.fuelLogs);
+  if (nextLatestLog && nextLatestLog.fuelPercent !== undefined) {
+    const latestChanged =
+      !prevLatestLog ||
+      prevLatestLog.date !== nextLatestLog.date ||
+      prevLatestLog.odometer !== nextLatestLog.odometer ||
+      prevLatestLog.fuelPercent !== nextLatestLog.fuelPercent;
+    if (latestChanged) {
+      next.vehicle = {
+        ...next.vehicle,
+        fuelPercent: nextLatestLog.fuelPercent,
+      };
+    }
   }
 
   return {

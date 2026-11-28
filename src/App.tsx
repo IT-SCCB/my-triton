@@ -228,8 +228,9 @@ export default function App() {
   gasUrlRef.current = gasUrl;
   const gasAutoSyncRef = useRef(gasAutoSyncEnabled);
   gasAutoSyncRef.current = gasAutoSyncEnabled;
-  const gasPushInFlightRef = useRef(false);
-  const gasQueuedPushStateRef = useRef<VehicleMaintenanceState | null>(null);
+  // คิวส่งขึ้น Sheets แบบต่อกันทีละครั้ง — push อัตโนมัติกับ push ที่กดเอง
+  // จะได้ไม่ยิง POST ชนกันไปที่ Apps Script เดียวกัน (ชนกันแล้วฝ่ายหนึ่งมักล้ม)
+  const gasPushChainRef = useRef<Promise<void>>(Promise.resolve());
   const startupGasPullKeyRef = useRef<string | null>(null);
   const pendingFirestorePushRef = useRef(false);
 
@@ -260,37 +261,34 @@ export default function App() {
       return { ok: false, message: msg };
     }
 
-    if (gasPushInFlightRef.current && !options?.forceManual) {
-      gasQueuedPushStateRef.current = nextState;
-      return { ok: true, message: 'กำลังรอซิงค์รายการล่าสุดขึ้น Google Sheets...' };
-    }
-
-    gasPushInFlightRef.current = true;
-    setGasSyncStatus('syncing');
-    setGasSyncError(null);
-
-    try {
-      await pushToGoogleSheets(targetUrl, nextState);
-      const nowIso = new Date().toISOString();
-      setGasSyncStatus('synced');
+    // ต่อคิวหลัง push ก่อนหน้า: รอให้ push ที่กำลังวิ่งอยู่จบก่อน แล้วค่อยส่งของตัวเอง
+    // ผลที่คืนคือผลของ push ตัวเองจริง ๆ (ไม่ใช่แค่ "กำลังรอ")
+    const run = gasPushChainRef.current.then(async () => {
+      setGasSyncStatus('syncing');
       setGasSyncError(null);
-      setGasLastDirection('push');
-      setGasLastSyncAt(nowIso);
-      saveGasLastSyncAt(nowIso);
-      return { ok: true, message: 'ส่งข้อมูลขึ้น Google Sheets สำเร็จเรียบร้อยแล้ว' };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'เชื่อมต่อไม่สำเร็จ';
-      setGasSyncStatus('error');
-      setGasSyncError(msg);
-      return { ok: false, message: `เชื่อมต่อไม่สำเร็จ: ${msg}` };
-    } finally {
-      gasPushInFlightRef.current = false;
-      const queued = gasQueuedPushStateRef.current;
-      if (queued) {
-        gasQueuedPushStateRef.current = null;
-        void triggerBackgroundGasPush(queued);
+
+      try {
+        await pushToGoogleSheets(targetUrl, nextState);
+        const nowIso = new Date().toISOString();
+        setGasSyncStatus('synced');
+        setGasSyncError(null);
+        setGasLastDirection('push');
+        setGasLastSyncAt(nowIso);
+        saveGasLastSyncAt(nowIso);
+        return { ok: true, message: 'ส่งข้อมูลขึ้น Google Sheets สำเร็จเรียบร้อยแล้ว' };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'เชื่อมต่อไม่สำเร็จ';
+        setGasSyncStatus('error');
+        setGasSyncError(msg);
+        return { ok: false, message: `เชื่อมต่อไม่สำเร็จ: ${msg}` };
       }
-    }
+    });
+    // เก็บคิวไว้โดยไม่ให้ error หลุดมาทำลายลูกโซ่
+    gasPushChainRef.current = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
   }
 
   function commitState(

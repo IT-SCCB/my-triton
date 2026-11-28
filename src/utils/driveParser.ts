@@ -35,17 +35,184 @@ function normalizeCategory(raw?: string): ServiceCategory {
   return 'other';
 }
 
+function parseCsvRows(raw: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (raw[i + 1] === '"') {
+          cell += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cell += ch;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(cell.trim());
+      cell = '';
+    } else if (ch === '\r' || ch === '\n') {
+      if (ch === '\r' && raw[i + 1] === '\n') {
+        i += 1;
+      }
+      row.push(cell.trim());
+      if (row.some((c) => c.length > 0)) {
+        rows.push(row);
+      }
+      row = [];
+      cell = '';
+    } else {
+      cell += ch;
+    }
+  }
+
+  row.push(cell.trim());
+  if (row.some((c) => c.length > 0)) {
+    rows.push(row);
+  }
+  return rows;
+}
+
+function parseSlashDateToIso(raw: string): string | null {
+  const match = /(\d{1,2})[/-](\d{1,2})[/-](\d{4})/.exec(raw);
+  if (!match) return null;
+  const day = Number(match[1]);
+  const month = Number(match[2]);
+  const rawYear = Number(match[3]);
+  const year = rawYear >= 2400 ? rawYear - 543 : rawYear;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+function parseThaiDashboardCsv(
+  text: string,
+  fileName: string
+): ImportedVehiclePatch | null {
+  if (
+    !text.includes('เลขไมล์ปัจจุบัน') &&
+    !text.includes('แดชบอร์ดภาพรวมยานพาหนะ') &&
+    !text.includes('ระดับน้ำมันคงเหลือปัจจุบัน')
+  ) {
+    return null;
+  }
+
+  const rows = parseCsvRows(text);
+  if (rows.length === 0) return null;
+
+  let updatedOdometer: number | null = null;
+  let updatedFuelPercent: number | null = null;
+  let updatedDate: string | null = null;
+  let extraNote = '';
+
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r];
+    for (let c = 0; c < row.length; c++) {
+      const label = row[c];
+      if (label.includes('เลขไมล์ปัจจุบัน')) {
+        const valueCell = rows[r + 1]?.[c] ?? '';
+        const odoMatch = /([\d,]+(?:\.\d+)?)\s*(?:km|กม\.?)?/i.exec(valueCell);
+        if (odoMatch) {
+          const parsedOdo = Math.round(Number(odoMatch[1].replace(/,/g, '')));
+          if (Number.isFinite(parsedOdo) && parsedOdo > 0) {
+            updatedOdometer = parsedOdo;
+          }
+        }
+        const metaCell = rows[r + 2]?.[c] ?? '';
+        if (metaCell) {
+          const iso = parseSlashDateToIso(metaCell);
+          if (iso) updatedDate = iso;
+          const noteMatch = /\(([^)]+)\)/.exec(metaCell);
+          if (noteMatch?.[1]) {
+            extraNote = noteMatch[1].trim();
+          }
+        }
+      }
+
+      if (label.includes('ระดับน้ำมันคงเหลือปัจจุบัน')) {
+        const valueCell = rows[r + 1]?.[c] ?? '';
+        const pctMatch = /(\d+(?:\.\d+)?)\s*%/.exec(valueCell);
+        if (pctMatch) {
+          const parsedPct = Math.round(Number(pctMatch[1]));
+          if (Number.isFinite(parsedPct) && parsedPct >= 0 && parsedPct <= 100) {
+            updatedFuelPercent = parsedPct;
+          }
+        }
+      }
+    }
+  }
+
+  if (updatedOdometer === null && updatedFuelPercent === null) {
+    return null;
+  }
+
+  const summaryParts: string[] = [];
+  if (updatedOdometer !== null) {
+    summaryParts.push(`เลขไมล์ ${updatedOdometer.toLocaleString('th-TH')} กม.`);
+  }
+  if (updatedFuelPercent !== null) {
+    summaryParts.push(`น้ำมัน ${updatedFuelPercent}%`);
+  }
+  if (updatedDate) {
+    summaryParts.push(`วันที่ ${updatedDate}`);
+  }
+  if (extraNote) {
+    summaryParts.push(extraNote);
+  }
+
+  return {
+    summary: `นำเข้าจากไฟล์ CSV (${fileName}): ${summaryParts.join(' · ')}`,
+    updatedOdometer,
+    updatedFuelPercent,
+    updatedDate,
+    sourceLabel: extraNote
+      ? `Google Sheets CSV (${extraNote})`
+      : `Google Sheets CSV (${fileName})`,
+    newFuelLogs: [],
+    newServices: [],
+  };
+}
+
 export function parseDriveTextDeterministic(
   text: string,
   fileName: string
 ): ImportedVehiclePatch | null {
   const trimmed = text.trim();
   if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) {
-    return null;
+    return parseThaiDashboardCsv(trimmed, fileName);
   }
 
   try {
     const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+
+    // 0. AppState wrapper JSON exported from Google Sheets AppState!A1
+    if (
+      parsed.fullState &&
+      typeof parsed.fullState === 'object' &&
+      (parsed.fullState as VehicleMaintenanceState).vehicle &&
+      Array.isArray((parsed.fullState as VehicleMaintenanceState).services) &&
+      Array.isArray((parsed.fullState as VehicleMaintenanceState).fuelLogs)
+    ) {
+      const fullState = parsed.fullState as VehicleMaintenanceState;
+      return {
+        summary: `พบข้อมูลฉบับเต็มจากไฟล์ ${fileName} (เลขไมล์ ${fullState.vehicle.currentOdometer.toLocaleString('th-TH')} กม., เติมน้ำมัน ${fullState.fuelLogs.length} รอบ, ซ่อมบำรุง ${fullState.services.length} รายการ)`,
+        replaceFullState: fullState,
+        updatedOdometer: fullState.vehicle.currentOdometer,
+        updatedFuelPercent: fullState.vehicle.fuelPercent,
+        newFuelLogs: [],
+        newServices: [],
+      };
+    }
 
     // 1. Full VehicleMaintenanceState JSON
     if (

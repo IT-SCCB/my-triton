@@ -81,3 +81,27 @@ test('mergeImportedPatch deduplicates existing entries and appends new readings'
   assert.equal(merged.services[0].totalCost, 350);
   assert.equal(merged.odometerLogs[0].odometer, 234150);
 });
+
+test('parseDriveTextDeterministic parses exported Thai Google Sheets Dashboard CSV cleanly', () => {
+  const csv = [
+    ',,,,,,',
+    ',🚘 แดชบอร์ดภาพรวมยานพาหนะ — Triton 2012 (อ้วนพี),,,,,',
+    ',Mitsubishi Triton 2.5 Di-D (4D56 AT) ยกสูง 4 ประตู | ถังน้ำมัน 75 ลิตร | ระบบอัปเดตอัตโนมัติ,,,,,',
+    ',,,,,,',
+    ',เลขไมล์ปัจจุบัน,,ระดับน้ำมันคงเหลือปัจจุบัน,,อัตราสิ้นเปลืองเฉลี่ย,',
+    ',"235,087 km",,45.0%,,13.94 km/L,',
+    ',ล่าสุด 27/11/2026 (รีเซ็ต TRIP เป็น 0.0 แล้ว),,คงเหลือ 33.75 ลิตร (ถัง 75L),,ดีที่สุด: 70.04 km/L,',
+  ].join('\n');
+
+  const patch = parseDriveTextDeterministic(csv, 'Triton_2012.csv');
+  assert.ok(patch, 'Dashboard CSV should be parsed deterministically');
+  assert.equal(patch.updatedOdometer, 235087);
+  assert.equal(patch.updatedFuelPercent, 45);
+  assert.equal(patch.updatedDate, '2026-11-27');
+
+  const merged = mergeImportedPatch(SEED_VEHICLE_STATE, patch);
+  assert.equal(merged.vehicle.currentOdometer, 235087);
+  assert.equal(merged.vehicle.fuelPercent, 45);
+  assert.equal(merged.vehicle.lastUpdatedDate, '2026-11-27');
+  assert.equal(merged.odometerLogs[0].odometer, 235087);
+});
