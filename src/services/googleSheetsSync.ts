@@ -145,6 +145,13 @@ async function parseGasJsonResponse<T>(res: Response): Promise<T> {
   }
 }
 
+class GasTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'GasTimeoutError';
+  }
+}
+
 async function fetchGasWithTimeout(
   url: string,
   init: RequestInit
@@ -158,7 +165,7 @@ async function fetchGasWithTimeout(
     });
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {
-      throw new Error('หมดเวลาเชื่อมต่อ Google Sheets (เกิน 20 วินาที)');
+      throw new GasTimeoutError('หมดเวลาเชื่อมต่อ Google Sheets (เกิน 20 วินาที)');
     }
     throw new Error(
       'เชื่อมต่อ Google Apps Script ไม่ได้ (ตรวจสอบอินเทอร์เน็ต, URL ลงท้าย /exec หรือตั้งค่าสิทธิ์ Web App เป็น "ทุกคน / Anyone")'
@@ -195,11 +202,17 @@ export async function pushToGoogleSheets(
   const trimmed = url.trim();
   assertUsableGasUrl(trimmed);
 
-  // Do not set Content-Type: application/json so Google Apps Script accepts CORS simple POST
-  const res = await fetchGasWithTimeout(trimmed, {
-    method: 'POST',
-    body: JSON.stringify(buildGasSyncPayload(state)),
-  });
+  const body = JSON.stringify(buildGasSyncPayload(state));
+  let res: Response;
+  try {
+    // Do not set Content-Type: application/json so Google Apps Script accepts CORS simple POST
+    res = await fetchGasWithTimeout(trimmed, { method: 'POST', body });
+  } catch (err) {
+    if (!(err instanceof GasTimeoutError)) {
+      throw err;
+    }
+    res = await fetchGasWithTimeout(trimmed, { method: 'POST', body });
+  }
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
   }

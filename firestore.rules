@@ -188,6 +188,8 @@ service cloud.firestore {
           'liters',
           'pricePerLiter',
           'kml',
+          'fuelPercent',
+          'fuelLitersRemaining',
           'note',
           'createdAt',
           'updatedAt'
@@ -206,6 +208,8 @@ service cloud.firestore {
         && data.liters is number && data.liters > 0 && data.liters <= 10000
         && data.pricePerLiter is number && data.pricePerLiter >= 0 && data.pricePerLiter <= 10000
         && data.kml is number && data.kml >= 0 && data.kml <= 500
+        && (!('fuelPercent' in data) || data.fuelPercent == null || (data.fuelPercent is number && data.fuelPercent >= 0 && data.fuelPercent <= 100))
+        && (!('fuelLitersRemaining' in data) || data.fuelLitersRemaining == null || (data.fuelLitersRemaining is number && data.fuelLitersRemaining >= 0 && data.fuelLitersRemaining <= 200))
         && data.note is string && data.note.size() >= 1 && data.note.size() <= 300
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -449,6 +453,8 @@ service cloud.firestore {
             'liters',
             'pricePerLiter',
             'kml',
+            'fuelPercent',
+            'fuelLitersRemaining',
             'note',
             'updatedAt'
           ]);

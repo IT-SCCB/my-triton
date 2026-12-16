@@ -72,7 +72,7 @@
 จึงควรใช้คีย์แยกสำหรับแอปนี้โดยเฉพาะ และล็อกสิทธิ์ให้แคบที่สุด:
 
 1. เปิด Google Cloud Console → โปรเจกต์ `gen-lang-client-0842510096` →
-   **APIs & Services → Credentials** → สร้าง/เลือก API key สำหรับแอปนี้
+   **APIs & Services → Credentials** → กด **+ Create credentials → API key** เพื่อ**สร้างคีย์ใหม่แยกต่างหาก** (⚠️ **ห้าม**ไปแก้ไขหรือจำกัดสิทธิ์ของคีย์ `Browser key (auto created by Firebase)` ที่แอปใช้ใน `firebase-applet-config.json` ไม่เช่นนั้น Firebase Auth/Firestore จะถูกบล็อกด้วย `auth/permission-denied-on-the-service`)
 2. ตั้ง **API restrictions → Restrict key → Generative Language API** เท่านั้น
 3. ตั้ง **Application restrictions → HTTP referrers** ใส่ `https://it-sccb.github.io/*`
    แล้วบันทึก — จากนั้นเทส OCR จริง (ข้อ 5) ถ้า OCR ขึ้น 403 ให้เอา
@@ -110,6 +110,7 @@
 | ขึ้น `auth/unauthorized-domain` | ยังไม่ได้เพิ่มโดเมนในข้อ 3 | ทำข้อ 3 แล้วรอ 1–2 นาที ลองใหม่ |
 | ป๊อปอัปล็อกอินไม่ขึ้น / โดนบล็อก | เบราว์เซอร์บล็อกป๊อปอัป | อนุญาตป๊อปอัปสำหรับ `it-sccb.github.io` แล้วกดล็อกอินใหม่ |
 | ขึ้น `Missing or insufficient permissions` | Firestore rules ยังไม่ตรงกับ repo หรือบัญชี Google ยังไม่ยืนยันอีเมล | ทำข้อ 2 (deploy rules) และยืนยันอีเมลของบัญชี Google ที่ใช้ล็อกอิน |
+| ขึ้น `auth/permission-denied-on-the-service` หรือ `client is offline` | API key ของ Firebase ถูกจำกัดสิทธิ์/ปิดใช้งาน หรือโปรเจกต์ `gen-lang-client-0842510096` ถูกปิดการใช้งาน API | เปิด Google Cloud Console → **APIs & Services → Credentials** ตรวจคีย์ของ Firebase ให้ไม่ถูกจำกัดจนบล็อก **Token Service API**, **Identity Toolkit API**, **Cloud Firestore API** และ **Firebase Installations API** (และตรวจว่า **Application restrictions** ไม่ได้บล็อกโดเมนที่ใช้ หรือโปรเจกต์ไม่ถูกระงับ/แจ้งเตือนคีย์รั่วในอีเมล) |
 | ล็อกอินได้แต่ข้อมูลไม่ซิงค์ (ขึ้นว่าเชื่อมต่อไม่ได้) | โควตา Firestore ฟรีรายวันเต็ม หรือ rules ไม่อนุญาต | ดูข้อความ error บนหน้าแอป — ถ้าบอกว่าโควตาเต็มให้รอวันถัดไป |
 
 ## ไฟล์ที่แก้/เพิ่มในรอบนี้

@@ -4,6 +4,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -120,6 +121,33 @@ function sanitizeScheduleIntervals(
   return out;
 }
 
+function clampFuelGaugeInt(raw: number | undefined | null, fallback = 55): number {
+  const value = typeof raw === 'number' && Number.isFinite(raw) ? raw : fallback;
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+
+function buildOptionalFuelLevelFields(
+  entry: Pick<FuelLogEntry, 'fuelPercent' | 'fuelLitersRemaining'>
+): {
+  fuelPercent?: number;
+  fuelLitersRemaining?: number;
+} {
+  const fields: { fuelPercent?: number; fuelLitersRemaining?: number } = {};
+  if (entry.fuelPercent !== undefined && entry.fuelPercent !== null) {
+    const pct = Number(entry.fuelPercent);
+    if (Number.isFinite(pct)) {
+      fields.fuelPercent = Math.max(0, Math.min(100, pct));
+    }
+  }
+  if (entry.fuelLitersRemaining !== undefined && entry.fuelLitersRemaining !== null) {
+    const liters = Number(entry.fuelLitersRemaining);
+    if (Number.isFinite(liters)) {
+      fields.fuelLitersRemaining = Math.max(0, Math.min(200, liters));
+    }
+  }
+  return fields;
+}
+
 function buildVehicleDocPayload(
   userId: string,
   vehicle: VehicleProfile,
@@ -135,7 +163,7 @@ function buildVehicleDocPayload(
     engineSpec: clampStr(vehicle.engineSpec, 80, '2.5 DI-D'),
     year: Math.max(1950, Math.min(2100, Math.round(vehicle.year || 2012))),
     tankCapacityLiters: Math.max(1, Math.min(500, Number(vehicle.tankCapacityLiters || 75))),
-    fuelPercent: Math.max(0, Math.min(100, Math.round(vehicle.fuelPercent ?? 55))),
+    fuelPercent: clampFuelGaugeInt(vehicle.fuelPercent),
     currentOdometer: Math.max(1, Math.min(2_000_000, Math.round(vehicle.currentOdometer || 1))),
     lastUpdatedDate: sanitizeDateStr(vehicle.lastUpdatedDate),
     lastUpdatedSource: clampStr(vehicle.lastUpdatedSource, 200, 'อัปเดตผ่านหน้าเว็บ'),
@@ -236,20 +264,7 @@ function buildFuelDocPayload(
     liters: Math.max(0.001, Math.min(10_000, Number(entry.liters || 1))),
     pricePerLiter: Math.max(0, Math.min(10_000, Number(entry.pricePerLiter || 0))),
     kml: Math.max(0, Math.min(500, Number(entry.kml || 0))),
-    ...(entry.fuelPercent !== undefined && entry.fuelPercent !== null
-      ? {
-          fuelPercent: Math.max(0, Math.min(100, Number(entry.fuelPercent))),
-        }
-      : {}),
-    ...(entry.fuelLitersRemaining !== undefined &&
-    entry.fuelLitersRemaining !== null
-      ? {
-          fuelLitersRemaining: Math.max(
-            0,
-            Math.min(200, Number(entry.fuelLitersRemaining))
-          ),
-        }
-      : {}),
+    ...buildOptionalFuelLevelFields(entry),
     note: clampStr(entry.note, 300, 'เติมน้ำมันดีเซล'),
     createdAt: timestamps.createdAt,
     updatedAt: timestamps.updatedAt,
@@ -321,21 +336,32 @@ function buildLegalDocPayload(
   return { id, payload };
 }
 
+function hasAnyVehicleRecords(state: VehicleMaintenanceState): boolean {
+  return (
+    state.services.length > 0 ||
+    state.fuelLogs.length > 0 ||
+    state.odometerLogs.length > 0 ||
+    (state.legalDocuments?.length ?? 0) > 0
+  );
+}
+
 export async function seedVehicleToFirestore(
   userId: string,
   initialState: VehicleMaintenanceState
 ): Promise<void> {
   const vehiclePath = `users/${userId}/vehicles/${DEFAULT_VEHICLE_ID}`;
-  const batch = writeBatch(db);
   const now = serverTimestamp();
+  const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
 
   const vehicleRef = doc(db, 'users', userId, 'vehicles', DEFAULT_VEHICLE_ID);
-  batch.set(
-    vehicleRef,
-    buildVehicleDocPayload(userId, initialState.vehicle, initialState.scheduleIntervals, {
-      createdAt: now,
-      updatedAt: now,
-    })
+  ops.push((batch) =>
+    batch.set(
+      vehicleRef,
+      buildVehicleDocPayload(userId, initialState.vehicle, initialState.scheduleIntervals, {
+        createdAt: now,
+        updatedAt: now,
+      })
+    )
   );
 
   for (const s of initialState.services) {
@@ -343,9 +369,11 @@ export async function seedVehicleToFirestore(
       createdAt: now,
       updatedAt: now,
     });
-    batch.set(
-      doc(db, 'users', userId, 'vehicles', DEFAULT_VEHICLE_ID, 'services', id),
-      payload
+    ops.push((batch) =>
+      batch.set(
+        doc(db, 'users', userId, 'vehicles', DEFAULT_VEHICLE_ID, 'services', id),
+        payload
+      )
     );
   }
 
@@ -354,9 +382,11 @@ export async function seedVehicleToFirestore(
       createdAt: now,
       updatedAt: now,
     });
-    batch.set(
-      doc(db, 'users', userId, 'vehicles', DEFAULT_VEHICLE_ID, 'fuelLogs', id),
-      payload
+    ops.push((batch) =>
+      batch.set(
+        doc(db, 'users', userId, 'vehicles', DEFAULT_VEHICLE_ID, 'fuelLogs', id),
+        payload
+      )
     );
   }
 
@@ -365,9 +395,11 @@ export async function seedVehicleToFirestore(
       createdAt: now,
       updatedAt: now,
     });
-    batch.set(
-      doc(db, 'users', userId, 'vehicles', DEFAULT_VEHICLE_ID, 'odometerLogs', id),
-      payload
+    ops.push((batch) =>
+      batch.set(
+        doc(db, 'users', userId, 'vehicles', DEFAULT_VEHICLE_ID, 'odometerLogs', id),
+        payload
+      )
     );
   }
 
@@ -376,14 +408,23 @@ export async function seedVehicleToFirestore(
       createdAt: now,
       updatedAt: now,
     });
-    batch.set(
-      doc(db, 'users', userId, 'vehicles', DEFAULT_VEHICLE_ID, 'legalDocuments', id),
-      payload
+    ops.push((batch) =>
+      batch.set(
+        doc(db, 'users', userId, 'vehicles', DEFAULT_VEHICLE_ID, 'legalDocuments', id),
+        payload
+      )
     );
   }
 
   try {
-    await batch.commit();
+    const CHUNK = 400;
+    for (let i = 0; i < ops.length; i += CHUNK) {
+      const batch = writeBatch(db);
+      for (const fn of ops.slice(i, i + CHUNK)) {
+        fn(batch);
+      }
+      await batch.commit();
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, vehiclePath);
   }
@@ -446,11 +487,27 @@ export function ensureSeededAndSubscribeToVehicle(
   async function start() {
     const vehicleRef = doc(db, 'users', userId, 'vehicles', DEFAULT_VEHICLE_ID);
     try {
+      if (auth.currentUser) {
+        await auth.currentUser.getIdToken();
+        if (cancelled) return;
+      }
       const snap = await getDoc(vehicleRef);
       if (cancelled) return;
       if (!snap.exists()) {
         await seedVehicleToFirestore(userId, fallbackLocalState);
         if (cancelled) return;
+      } else if (hasAnyVehicleRecords(fallbackLocalState)) {
+        const [srvSnap, fuelSnap, odoSnap, legalSnap] = await Promise.all([
+          getDocs(query(collection(db, servicesPath), where('ownerId', '==', userId), limit(1))),
+          getDocs(query(collection(db, fuelPath), where('ownerId', '==', userId), limit(1))),
+          getDocs(query(collection(db, odoPath), where('ownerId', '==', userId), limit(1))),
+          getDocs(query(collection(db, legalDocsPath), where('ownerId', '==', userId), limit(1))),
+        ]);
+        if (cancelled) return;
+        if (srvSnap.empty && fuelSnap.empty && odoSnap.empty && legalSnap.empty) {
+          await fsSyncFullState(userId, fallbackLocalState, fallbackLocalState);
+          if (cancelled) return;
+        }
       }
     } catch (error) {
       try {
@@ -686,7 +743,7 @@ export async function fsUpdateFuelGauge(
   const vehiclePath = `users/${userId}/vehicles/${DEFAULT_VEHICLE_ID}`;
   try {
     await updateDoc(doc(db, vehiclePath), {
-      fuelPercent: Math.max(0, Math.min(100, Math.round(fuelPercent))),
+      fuelPercent: clampFuelGaugeInt(fuelPercent),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -767,6 +824,7 @@ export async function fsUpdateFuelLog(
       liters: Math.max(0.001, Math.min(10_000, Number(entry.liters || 1))),
       pricePerLiter: Math.max(0, Math.min(10_000, Number(entry.pricePerLiter || 0))),
       kml: Math.max(0, Math.min(500, Number(entry.kml || 0))),
+      ...buildOptionalFuelLevelFields(entry),
       note: clampStr(entry.note, 300, 'เติมน้ำมันดีเซล'),
       updatedAt: serverTimestamp(),
     });
@@ -979,7 +1037,7 @@ export async function fsSyncFullState(
       currentOdometer: Math.max(1, Math.min(2_000_000, Math.round(nextState.vehicle.currentOdometer || 1))),
       lastUpdatedDate: sanitizeDateStr(nextState.vehicle.lastUpdatedDate),
       lastUpdatedSource: clampStr(nextState.vehicle.lastUpdatedSource, 200, 'ซิงค์ข้อมูล'),
-      fuelPercent: Math.max(0, Math.min(100, Math.round(nextState.vehicle.fuelPercent ?? 55))),
+      fuelPercent: clampFuelGaugeInt(nextState.vehicle.fuelPercent),
       scheduleIntervals: sanitizeScheduleIntervals(nextState.scheduleIntervals),
       nickname: clampStr(nextState.vehicle.nickname, 80, 'อ้วนพี'),
       make: clampStr(nextState.vehicle.make, 80, 'Mitsubishi'),
@@ -1054,6 +1112,7 @@ export async function fsSyncFullState(
           liters: Math.max(0.001, Math.min(10_000, Number(f.liters || 1))),
           pricePerLiter: Math.max(0, Math.min(10_000, Number(f.pricePerLiter || 0))),
           kml: Math.max(0, Math.min(500, Number(f.kml || 0))),
+          ...buildOptionalFuelLevelFields(f),
           note: clampStr(f.note, 300, 'เติมน้ำมันดีเซล'),
           updatedAt: now,
         })

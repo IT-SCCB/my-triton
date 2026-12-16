@@ -265,6 +265,14 @@
         "kml": {
           "type": "number"
         },
+        "fuelPercent": {
+          "type": "number",
+          "description": "Optional fuel gauge percentage after refill (0-100)."
+        },
+        "fuelLitersRemaining": {
+          "type": "number",
+          "description": "Optional estimated fuel remaining after refill in liters (0-200)."
+        },
         "note": {
           "type": "string",
           "minLength": 1,

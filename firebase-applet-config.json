@@ -1,12 +1,9 @@
 {
-  "projectId": "gen-lang-client-0842510096",
-  "appId": "1:42524956792:web:0d5867a4e597f79477f58d",
-  "apiKey": "AIzaSyCWzEIBi8-NcJRRORWT8IoXwSJ3mAM3Z1c",
-  "authDomain": "gen-lang-client-0842510096.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-tritonservicetra-7ad533c6-389b-46cf-a766-436047e0846d",
-  "storageBucket": "gen-lang-client-0842510096.firebasestorage.app",
-  "messagingSenderId": "42524956792",
-  "measurementId": "",
-  "oAuthClientId": "42524956792-noq79q0n5gbua8buhss1047te1go57t8.apps.googleusercontent.com",
-  "recaptchaSiteKey": ""
+  "apiKey": "AIzaSyB5fYVri4guQADWnwa6D1CIroWJTrnQTIQ",
+  "authDomain": "my-triton.firebaseapp.com",
+  "projectId": "my-triton",
+  "storageBucket": "my-triton.firebasestorage.app",
+  "messagingSenderId": "270799469003",
+  "appId": "1:270799469003:web:f3f542c4631ede7f821e4e",
+  "firestoreDatabaseId": "(default)"
 }

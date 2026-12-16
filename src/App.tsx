@@ -147,6 +147,12 @@ function formatCloudErrorMessage(err: unknown): string {
     const upgradeUrl = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`;
     return `โควต้าการใช้งาน Firestore ฟรีรายวันเต็มแล้ว (จะรีเซ็ตในวันถัดไป) สามารถอัปเกรดได้ที่ ${upgradeUrl}`;
   }
+  if (raw.includes('auth/permission-denied-on-the-service')) {
+    return `API key หรือโปรเจกต์ Firebase (${firebaseConfig.projectId}) ถูกบล็อกจากบริการของ Google (403) กรุณาตรวจสอบ API/Referrer restrictions ของคีย์ใน Google Cloud Console (APIs & Services > Credentials) และสถานะโปรเจกต์/การเปิดใช้งาน Token Service API, Identity Toolkit API และ Cloud Firestore API`;
+  }
+  if (raw.includes('auth/api-key-not-valid')) {
+    return `Firebase API key ของโปรเจกต์ ${firebaseConfig.projectId} ไม่ถูกต้อง กรุณาตรวจสอบการตั้งค่า Firebase`;
+  }
   if (raw.includes('Missing or insufficient permissions') || raw.includes('permission-denied')) {
     return 'ไม่มีสิทธิ์เข้าถึงข้อมูล Firestore (ตรวจสอบว่าได้อัปเดต Firestore Rules ล่าสุดแล้ว และบัญชี Google ยืนยันอีเมลแล้ว)';
   }
@@ -159,6 +165,9 @@ function formatCloudErrorMessage(err: unknown): string {
   }
   if (raw.includes('auth/popup-closed-by-user')) {
     return 'ปิดหน้าต่างล็อกอินก่อนดำเนินการเสร็จสิ้น';
+  }
+  if (raw.includes('client is offline') || raw.includes('auth/network-request-failed')) {
+    return 'เชื่อมต่อฐานข้อมูล Firestore ไม่ได้ (ออฟไลน์หรือการยืนยันตัวตนกับ Firebase ถูกปฏิเสธ) กรุณาตรวจสอบอินเทอร์เน็ตและสิทธิ์ API key ใน Google Cloud Console ระบบยังคงบันทึกข้อมูลในเครื่องให้ตามปกติ';
   }
   if (raw.includes('NOT_FOUND') || raw.includes('No document to update')) {
     return 'ไม่พบเอกสารเดิมใน Firestore ระบบได้บันทึกในเครื่องไว้ให้แล้ว กรุณาลองซิงค์ใหม่อีกครั้ง';
@@ -182,6 +191,7 @@ export default function App() {
     'local' | 'connecting' | 'synced' | 'error'
   >('local');
   const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
+  const [cloudReconnectTick, setCloudReconnectTick] = useState(0);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
   const [serviceModalOpen, setServiceModalOpen] = useState(false);
@@ -226,13 +236,8 @@ export default function App() {
 
   const gasUrlRef = useRef(gasUrl);
   gasUrlRef.current = gasUrl;
-  const gasAutoSyncRef = useRef(gasAutoSyncEnabled);
-  gasAutoSyncRef.current = gasAutoSyncEnabled;
-  // คิวส่งขึ้น Sheets แบบต่อกันทีละครั้ง — push อัตโนมัติกับ push ที่กดเอง
-  // จะได้ไม่ยิง POST ชนกันไปที่ Apps Script เดียวกัน (ชนกันแล้วฝ่ายหนึ่งมักล้ม)
+  // คิวส่งขึ้น Sheets แบบต่อกันทีละครั้งเมื่อผู้ใช้กดส่งออกเอง
   const gasPushChainRef = useRef<Promise<void>>(Promise.resolve());
-  const startupGasPullKeyRef = useRef<string | null>(null);
-  const pendingFirestorePushRef = useRef(false);
 
   function updateNotificationPrefs(
     updater:
@@ -251,8 +256,8 @@ export default function App() {
     options?: { forceManual?: boolean; urlOverride?: string }
   ): Promise<{ ok: boolean; message: string }> {
     const targetUrl = (options?.urlOverride ?? gasUrlRef.current).trim();
-    if (!options?.forceManual && (!gasAutoSyncRef.current || !isValidGasWebhookUrl(targetUrl))) {
-      return { ok: false, message: 'ยังไม่ได้เปิดใช้งานหรือไม่ได้ระบุ URL ของ Google Sheets' };
+    if (!options?.forceManual) {
+      return { ok: false, message: 'ปิดการส่งข้อมูลไป Google Sheets อัตโนมัติแล้ว กรุณากดส่งออกแบบแมนนวล' };
     }
     if (!isValidGasWebhookUrl(targetUrl)) {
       const msg = 'URL ของ Google Apps Script Web App ไม่ถูกต้อง';
@@ -293,16 +298,14 @@ export default function App() {
 
   function commitState(
     next: VehicleMaintenanceState,
-    options?: { autoPush?: boolean }
+    _options?: { autoPush?: boolean }
   ) {
     setState(next);
     try {
+      // localStorage ใช้เป็น cache ในเครื่องเท่านั้น — ไม่ดันข้อมูลไป Google Sheets อัตโนมัติ
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
     } catch {
       // Ignore storage errors
-    }
-    if (options?.autoPush) {
-      void triggerBackgroundGasPush(next);
     }
   }
 
@@ -421,11 +424,6 @@ export default function App() {
           setCloudSyncError(null);
           setLoading(false);
 
-          if (pendingFirestorePushRef.current) {
-            pendingFirestorePushRef.current = false;
-            void triggerBackgroundGasPush(effectiveRemote);
-          }
-
           const sig = remoteState.fuelLogs.map((l) => `${l.id}:${l.odometer}:${l.distance}`).join('|');
           if (
             reconciled.changedLogs.length > 0 &&
@@ -457,60 +455,14 @@ export default function App() {
       active = false;
       unsubscribeFirestore?.();
     };
-  }, [authReady, authUser]);
-
-  // Auto-pull latest state from Google Sheets on page startup
-  useEffect(() => {
-    if (!authReady || loading || syncModalOpen) return;
-    const trimmedUrl = gasUrl.trim();
-    if (!gasAutoSyncEnabled || !isValidGasWebhookUrl(trimmedUrl)) return;
-
-    const pullKey = `${trimmedUrl}:${authUser?.uid ?? 'local'}`;
-    if (startupGasPullKeyRef.current === pullKey) return;
-    startupGasPullKeyRef.current = pullKey;
-
-    let cancelled = false;
-    let completed = false;
-    setGasSyncStatus('syncing');
-    setGasSyncError(null);
-
-    pullFromGoogleSheets(trimmedUrl)
-      .then(async ({ hasData, data }) => {
-        if (cancelled) return;
-        if (hasData) {
-          await handleImportCloudState(data);
-        }
-        if (cancelled) return;
-        completed = true;
-        const nowIso = new Date().toISOString();
-        setGasSyncStatus('synced');
-        setGasSyncError(null);
-        setGasLastDirection('pull');
-        setGasLastSyncAt(nowIso);
-        saveGasLastSyncAt(nowIso);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        completed = true;
-        setGasSyncStatus('error');
-        setGasSyncError(
-          err instanceof Error ? err.message : 'ดึงข้อมูลจาก Google Sheets ไม่สำเร็จ'
-        );
-      });
-
-    return () => {
-      cancelled = true;
-      if (!completed && startupGasPullKeyRef.current === pullKey) {
-        startupGasPullKeyRef.current = null;
-      }
-    };
-  }, [authReady, loading, syncModalOpen, gasUrl, gasAutoSyncEnabled, authUser?.uid]);
+  }, [authReady, authUser, cloudReconnectTick]);
 
   async function handleConnectCloud() {
     setCloudSyncError(null);
     setCloudSyncStatus('connecting');
     try {
       await googleSignIn();
+      setCloudReconnectTick((tick) => tick + 1);
     } catch (err) {
       setCloudSyncStatus('error');
       setCloudSyncError(formatCloudErrorMessage(err));
@@ -533,12 +485,10 @@ export default function App() {
 
   async function handleUpdateFuelGauge(fuelPercent: number) {
     if (authUser) {
-      pendingFirestorePushRef.current = true;
       try {
         await fsUpdateFuelGauge(authUser.uid, fuelPercent);
         return;
       } catch (err) {
-        pendingFirestorePushRef.current = false;
         setCloudSyncError(formatCloudErrorMessage(err));
       }
     }
@@ -569,12 +519,10 @@ export default function App() {
     note?: string;
   }) {
     if (authUser) {
-      pendingFirestorePushRef.current = true;
       try {
         await fsUpdateOdometer(authUser.uid, payload);
         return;
       } catch (err) {
-        pendingFirestorePushRef.current = false;
         setCloudSyncError(formatCloudErrorMessage(err));
       }
     }
@@ -645,12 +593,10 @@ export default function App() {
       };
 
       if (authUser) {
-        pendingFirestorePushRef.current = true;
         try {
           await fsUpdateFuelLog(authUser.uid, updatedEntry);
           return;
         } catch (err) {
-          pendingFirestorePushRef.current = false;
           setCloudSyncError(formatCloudErrorMessage(err));
         }
       }
@@ -695,7 +641,6 @@ export default function App() {
     };
 
     if (authUser) {
-      pendingFirestorePushRef.current = true;
       try {
         await fsAddFuelLog(authUser.uid, newEntry, {
           updateVehicleOdo: payload.odometer > state.vehicle.currentOdometer,
@@ -703,7 +648,6 @@ export default function App() {
         });
         return;
       } catch (err) {
-        pendingFirestorePushRef.current = false;
         setCloudSyncError(formatCloudErrorMessage(err));
       }
     }
@@ -738,12 +682,10 @@ export default function App() {
 
   async function handleDeleteFuelLog(id: string) {
     if (authUser) {
-      pendingFirestorePushRef.current = true;
       try {
         await fsDeleteFuelLog(authUser.uid, id);
         return;
       } catch (err) {
-        pendingFirestorePushRef.current = false;
         setCloudSyncError(formatCloudErrorMessage(err));
       }
     }
@@ -820,7 +762,6 @@ export default function App() {
     };
 
     if (authUser) {
-      pendingFirestorePushRef.current = true;
       try {
         await fsSaveService(
           authUser.uid,
@@ -830,7 +771,6 @@ export default function App() {
         );
         return;
       } catch (err) {
-        pendingFirestorePushRef.current = false;
         setCloudSyncError(formatCloudErrorMessage(err));
       }
     }
@@ -890,7 +830,6 @@ export default function App() {
     const todayIso = getTodayIsoDate();
     const revisionNote = `รีเซ็ตรอบใหม่ที่เลขไมล์ ${state.vehicle.currentOdometer.toLocaleString('th-TH')} กม.`;
     if (authUser) {
-      pendingFirestorePushRef.current = true;
       try {
         await fsResetServiceCycle(
           authUser.uid,
@@ -901,7 +840,6 @@ export default function App() {
         );
         return;
       } catch (err) {
-        pendingFirestorePushRef.current = false;
         setCloudSyncError(formatCloudErrorMessage(err));
       }
     }
@@ -934,12 +872,10 @@ export default function App() {
 
   async function handleDeleteService(id: string) {
     if (authUser) {
-      pendingFirestorePushRef.current = true;
       try {
         await fsDeleteService(authUser.uid, id);
         return;
       } catch (err) {
-        pendingFirestorePushRef.current = false;
         setCloudSyncError(formatCloudErrorMessage(err));
       }
     }
@@ -961,12 +897,10 @@ export default function App() {
 
   async function handleSaveLegalDocument(docItem: LegalDocuments, isEdit: boolean) {
     if (authUser) {
-      pendingFirestorePushRef.current = true;
       try {
         await fsSaveLegalDocument(authUser.uid, docItem, isEdit);
         return;
       } catch (err) {
-        pendingFirestorePushRef.current = false;
         setCloudSyncError(formatCloudErrorMessage(err));
       }
     }
@@ -1001,12 +935,10 @@ export default function App() {
 
   async function handleDeleteLegalDocument(docId: string) {
     if (authUser) {
-      pendingFirestorePushRef.current = true;
       try {
         await fsDeleteLegalDocument(authUser.uid, docId);
         return;
       } catch (err) {
-        pendingFirestorePushRef.current = false;
         setCloudSyncError(formatCloudErrorMessage(err));
       }
     }
@@ -1033,12 +965,10 @@ export default function App() {
       [key]: intervalKm,
     };
     if (authUser) {
-      pendingFirestorePushRef.current = true;
       try {
         await fsUpdateScheduleIntervals(authUser.uid, nextIntervals);
         return;
       } catch (err) {
-        pendingFirestorePushRef.current = false;
         setCloudSyncError(formatCloudErrorMessage(err));
       }
     }
@@ -1071,25 +1001,30 @@ export default function App() {
     const localMerge = mergeSheetsPayloadIntoState(currentBaseline, cloudPayload);
 
     let next: VehicleMaintenanceState;
-    try {
-      const res = await apiFetch('/api/sync-import', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(cloudPayload),
-      });
-      if (!res.ok) {
-        const err = (await res.json().catch(() => ({}))) as { error?: string };
-        if (res.status === 400 && err.error) {
-          throw new Error(err.error);
-        }
-        throw new ServerUnavailableError();
-      }
-      next = (await res.json()) as VehicleMaintenanceState;
-    } catch (err) {
-      if (!(err instanceof ServerUnavailableError)) {
-        throw err;
-      }
+    if (authUser) {
+      // เมื่อเชื่อมต่อ Firestore แล้ว ให้ผสานข้อมูลกับสถานะล่าสุดจาก Firestore โดยตรง
       next = localMerge.state;
+    } else {
+      try {
+        const res = await apiFetch('/api/sync-import', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(cloudPayload),
+        });
+        if (!res.ok) {
+          const err = (await res.json().catch(() => ({}))) as { error?: string };
+          if (res.status === 400 && err.error) {
+            throw new Error(err.error);
+          }
+          throw new ServerUnavailableError();
+        }
+        next = (await res.json()) as VehicleMaintenanceState;
+      } catch (err) {
+        if (!(err instanceof ServerUnavailableError)) {
+          throw err;
+        }
+        next = localMerge.state;
+      }
     }
 
     const reconciled = reconcileFuelLogsWithOdometer(next.fuelLogs, {
@@ -1122,7 +1057,6 @@ export default function App() {
   async function handleApplyDrivePatch(patch: ImportedVehiclePatch) {
     const next = mergeImportedPatch(state, patch);
     if (authUser) {
-      pendingFirestorePushRef.current = true;
       try {
         await fsCreateOrResetVehicleWithBatch(authUser.uid, state, next);
         commitState(next);
@@ -1133,7 +1067,6 @@ export default function App() {
         }).catch(() => {});
         return;
       } catch (err) {
-        pendingFirestorePushRef.current = false;
         setCloudSyncError(formatCloudErrorMessage(err));
       }
     }
@@ -1158,12 +1091,10 @@ export default function App() {
   async function handleResetSeed() {
     let firestoreSucceeded = false;
     if (authUser) {
-      pendingFirestorePushRef.current = true;
       try {
         await fsCreateOrResetVehicleWithBatch(authUser.uid, state, SEED_VEHICLE_STATE);
         firestoreSucceeded = true;
       } catch (err) {
-        pendingFirestorePushRef.current = false;
         setCloudSyncError(formatCloudErrorMessage(err));
       }
     }
