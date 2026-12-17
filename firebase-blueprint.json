@@ -467,9 +467,45 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "AppConfig": {
+      "title": "AppConfig",
+      "description": "Owner-scoped application configuration storing the optional Google Apps Script webhook URL.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user who owns this configuration document."
+        },
+        "gasWebhookUrl": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Configured Google Apps Script Web App URL for Google Sheets mirror sync, or empty string when cleared."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "gasWebhookUrl",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
+    "/users/{userId}/config/{configId}": {
+      "schema": {
+        "$ref": "#/entities/AppConfig"
+      },
+      "description": "Owner-scoped application configuration document (configId = 'app')."
+    },
     "/users/{userId}/vehicles/{vehicleId}": {
       "schema": {
         "$ref": "#/entities/VehicleProfile"

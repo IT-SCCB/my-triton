@@ -311,6 +311,54 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidAppConfig(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'gasWebhookUrl',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'gasWebhookUrl',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.gasWebhookUrl is string
+        && data.gasWebhookUrl.size() <= 1000
+        && (data.gasWebhookUrl.size() == 0 || data.gasWebhookUrl.matches('^https?://.+'))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId}/config/{configId} {
+      allow get: if isValidId(userId) && configId == 'app' && isOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if false;
+
+      allow create: if isValidId(userId)
+        && configId == 'app'
+        && isVerifiedUser()
+        && isOwner(userId)
+        && isValidAppConfig(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId)
+        && configId == 'app'
+        && isVerifiedUser()
+        && isOwner(userId)
+        && isValidAppConfig(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['gasWebhookUrl', 'updatedAt']);
+
+      allow delete: if isValidId(userId) && configId == 'app' && isVerifiedUser() && isOwner(userId) && existing().ownerId == request.auth.uid;
+    }
+
     match /users/{userId}/vehicles/{vehicleId} {
       allow get: if isValidId(userId) && isValidId(vehicleId) && isOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
       allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;

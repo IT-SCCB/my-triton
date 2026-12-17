@@ -1269,5 +1269,61 @@ export async function fsCreateOrResetVehicleWithBatch(
   await fsSyncFullState(userId, previousState, targetState);
 }
 
+export async function fsLoadGasWebhookUrl(userId: string): Promise<string | null> {
+  const path = `users/${userId}/config/app`;
+  try {
+    const snap = await getDoc(doc(db, 'users', userId, 'config', 'app'));
+    if (!snap.exists()) return null;
+    const raw = (snap.data() as { gasWebhookUrl?: unknown }).gasWebhookUrl;
+    if (typeof raw === 'string' && raw.trim()) {
+      return raw.trim();
+    }
+    return null;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function fsSaveGasWebhookUrl(
+  userId: string,
+  webhookUrl: string
+): Promise<void> {
+  const path = `users/${userId}/config/app`;
+  const configRef = doc(db, 'users', userId, 'config', 'app');
+  const cleaned = webhookUrl.trim().slice(0, 1000);
+  const now = serverTimestamp();
+
+  let exists = false;
+  try {
+    const snap = await getDoc(configRef);
+    exists = snap.exists();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+
+  if (exists) {
+    try {
+      await updateDoc(configRef, {
+        gasWebhookUrl: cleaned,
+        updatedAt: now,
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, path);
+    }
+    return;
+  }
+
+  try {
+    await setDoc(configRef, {
+      ownerId: userId,
+      gasWebhookUrl: cleaned,
+      createdAt: now,
+      updatedAt: now,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
 // Re-export setDoc cleanly in case future callers need single-doc upsert
 export { setDoc };

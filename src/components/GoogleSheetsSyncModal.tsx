@@ -11,7 +11,6 @@ import {
 } from 'lucide-react';
 import type { ChangeEvent } from 'react';
 import {
-  DEFAULT_GAS_WEBHOOK_URL,
   formatLastSyncBadgeTime,
   type GasSyncStatus,
 } from '../services/googleSheetsSync';
@@ -255,11 +254,7 @@ export function GoogleSheetsSyncModal({
               {urlInput.trim() && (
                 <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
                   <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>
-                    {DEFAULT_GAS_WEBHOOK_URL && urlInput.trim() === DEFAULT_GAS_WEBHOOK_URL
-                      ? 'ใช้ค่าตั้งต้นจากโค้ด + บันทึกในเครื่องแล้ว'
-                      : 'บันทึก URL ในเบราว์เซอร์แล้ว'}
-                  </span>
+                  <span>บันทึก URL ในเบราว์เซอร์แล้ว</span>
                 </span>
               )}
             </div>

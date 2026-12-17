@@ -9,15 +9,10 @@ export const GAS_AUTO_SYNC_STORAGE_KEY = 'ouanpee_gas_auto_sync_enabled';
 export const GAS_LAST_SYNC_STORAGE_KEY = 'ouanpee_gas_last_sync_at';
 
 /**
- * ค่าตั้งต้นของ Google Apps Script Web App URL (/exec)
- * คุณสามารถวางลิงก์ https://script.google.com/macros/s/.../exec ไว้ที่นี่โดยตรง
- * หรือกำหนดผ่านตัวแปรสภาพแวดล้อม VITE_GAS_WEBHOOK_URL
+ * ไม่กำหนด URL เริ่มต้นในโค้ดหรือจากตัวแปรสภาพแวดล้อม
+ * ผู้ใช้ตั้งค่า Google Apps Script Web App URL (/exec) ผ่านหน้าต่างซิงค์
  */
-export const DEFAULT_GAS_WEBHOOK_URL = (
-  typeof import.meta !== 'undefined' && import.meta.env?.VITE_GAS_WEBHOOK_URL
-    ? String(import.meta.env.VITE_GAS_WEBHOOK_URL)
-    : ''
-).trim();
+export const DEFAULT_GAS_WEBHOOK_URL = '';
 
 export type GasSyncStatus = 'unconfigured' | 'idle' | 'syncing' | 'synced' | 'error';
 
@@ -30,7 +25,7 @@ export function loadSavedGasWebhookUrl(): string {
   } catch {
     // Ignore storage errors
   }
-  return DEFAULT_GAS_WEBHOOK_URL;
+  return '';
 }
 
 export function saveGasWebhookUrl(url: string): string {
@@ -116,6 +111,15 @@ export function assertUsableGasUrl(trimmed: string): void {
     throw new Error(
       'ลิงก์นี้เป็นลิงก์ทดสอบ (/dev) ซึ่งติดสิทธิ์ล็อกอิน Google กรุณาใช้ลิงก์ Deploy จริงที่ลงท้ายด้วย /exec และตั้งสิทธิ์เป็น "ทุกคน / Anyone"'
     );
+  }
+}
+
+export function isUsableGasWebhookUrl(url: string): boolean {
+  try {
+    assertUsableGasUrl(url.trim());
+    return true;
+  } catch {
+    return false;
   }
 }
 

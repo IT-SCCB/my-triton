@@ -33,7 +33,9 @@ import {
   fsDeleteFuelLog,
   fsDeleteLegalDocument,
   fsDeleteService,
+  fsLoadGasWebhookUrl,
   fsResetServiceCycle,
+  fsSaveGasWebhookUrl,
   fsSaveLegalDocument,
   fsSaveService,
   fsUpdateFuelGauge,
@@ -48,6 +50,7 @@ import {
   testFirestoreConnection,
 } from './services/googleAuth';
 import {
+  isUsableGasWebhookUrl,
   isValidGasWebhookUrl,
   loadGasAutoSyncEnabled,
   loadGasLastSyncAt,
@@ -234,10 +237,21 @@ export default function App() {
   );
   const [gasSyncError, setGasSyncError] = useState<string | null>(null);
 
+  const [gasCatchUpTick, setGasCatchUpTick] = useState(0);
+
+  const authUserRef = useRef(authUser);
+  authUserRef.current = authUser;
+  const prevAuthUidRef = useRef<string | null>(null);
   const gasUrlRef = useRef(gasUrl);
   gasUrlRef.current = gasUrl;
-  // คิวส่งขึ้น Sheets แบบต่อกันทีละครั้งเมื่อผู้ใช้กดส่งออกเอง
+  // คิวส่งขึ้น Sheets แบบต่อกันทีละครั้ง
   const gasPushChainRef = useRef<Promise<void>>(Promise.resolve());
+  const gasUrlSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const gasConfigLoadGenRef = useRef(0);
+  const lastSavedRemoteGasUrlRef = useRef<string | null>(null);
+  const pendingCatchUpGasUrlRef = useRef<string | null>(null);
+  const lastCatchUpGasUrlRef = useRef<string | null>(null);
+  const lastMirroredSigRef = useRef<string | null>(null);
 
   function updateNotificationPrefs(
     updater:
@@ -251,13 +265,44 @@ export default function App() {
     });
   }
 
+  function persistGasUrlAndCatchUp(saved: string, options: { allowCatchUp: boolean }) {
+    if (saved && !isUsableGasWebhookUrl(saved)) {
+      return;
+    }
+
+    const currentUser = authUserRef.current;
+    if (currentUser && saved !== lastSavedRemoteGasUrlRef.current) {
+      const prevRemote = lastSavedRemoteGasUrlRef.current;
+      lastSavedRemoteGasUrlRef.current = saved;
+      void fsSaveGasWebhookUrl(currentUser.uid, saved).catch(() => {
+        if (lastSavedRemoteGasUrlRef.current === saved) {
+          lastSavedRemoteGasUrlRef.current = prevRemote;
+        }
+      });
+    }
+
+    if (!saved) {
+      pendingCatchUpGasUrlRef.current = null;
+      lastCatchUpGasUrlRef.current = null;
+      return;
+    }
+
+    if (options.allowCatchUp && lastCatchUpGasUrlRef.current !== saved) {
+      pendingCatchUpGasUrlRef.current = saved;
+      setGasCatchUpTick((tick) => tick + 1);
+    }
+  }
+
   async function triggerBackgroundGasPush(
     nextState: VehicleMaintenanceState,
     options?: { forceManual?: boolean; urlOverride?: string }
   ): Promise<{ ok: boolean; message: string }> {
     const targetUrl = (options?.urlOverride ?? gasUrlRef.current).trim();
-    if (!options?.forceManual) {
-      return { ok: false, message: 'ปิดการส่งข้อมูลไป Google Sheets อัตโนมัติแล้ว กรุณากดส่งออกแบบแมนนวล' };
+    if (!targetUrl) {
+      return { ok: false, message: 'กรุณาวาง URL ของ Google Apps Script Web App ก่อน' };
+    }
+    if (!options?.forceManual && !isUsableGasWebhookUrl(targetUrl)) {
+      return { ok: false, message: 'URL ของ Google Apps Script Web App ไม่ถูกต้อง' };
     }
     if (!isValidGasWebhookUrl(targetUrl)) {
       const msg = 'URL ของ Google Apps Script Web App ไม่ถูกต้อง';
@@ -269,6 +314,12 @@ export default function App() {
     // ต่อคิวหลัง push ก่อนหน้า: รอให้ push ที่กำลังวิ่งอยู่จบก่อน แล้วค่อยส่งของตัวเอง
     // ผลที่คืนคือผลของ push ตัวเองจริง ๆ (ไม่ใช่แค่ "กำลังรอ")
     const run = gasPushChainRef.current.then(async () => {
+      const sig = `${targetUrl}\n${JSON.stringify(nextState)}`;
+      if (!options?.forceManual && lastMirroredSigRef.current === sig) {
+        return { ok: true, message: 'ส่งข้อมูลขึ้น Google Sheets สำเร็จเรียบร้อยแล้ว' };
+      }
+
+      lastMirroredSigRef.current = sig;
       setGasSyncStatus('syncing');
       setGasSyncError(null);
 
@@ -298,14 +349,20 @@ export default function App() {
 
   function commitState(
     next: VehicleMaintenanceState,
-    _options?: { autoPush?: boolean }
+    options?: { autoPush?: boolean; skipMirrorPush?: boolean }
   ) {
+    latestStateRef.current = next;
     setState(next);
     try {
-      // localStorage ใช้เป็น cache ในเครื่องเท่านั้น — ไม่ดันข้อมูลไป Google Sheets อัตโนมัติ
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
     } catch {
       // Ignore storage errors
+    }
+    if (!options?.skipMirrorPush) {
+      const targetUrl = gasUrlRef.current.trim();
+      if (targetUrl && isUsableGasWebhookUrl(targetUrl)) {
+        void triggerBackgroundGasPush(next, { urlOverride: targetUrl }).catch(() => {});
+      }
     }
   }
 
@@ -338,8 +395,24 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    return () => {
+      if (gasUrlSaveTimerRef.current !== null) {
+        clearTimeout(gasUrlSaveTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     if (!authReady) return;
     let active = true;
+    const nextUid = authUser?.uid ?? null;
+    if (prevAuthUidRef.current !== null && prevAuthUidRef.current !== nextUid) {
+      lastSavedRemoteGasUrlRef.current = null;
+      pendingCatchUpGasUrlRef.current = null;
+      lastCatchUpGasUrlRef.current = null;
+      lastMirroredSigRef.current = null;
+    }
+    prevAuthUidRef.current = nextUid;
 
     if (!authUser) {
       setCloudSyncStatus('local');
@@ -364,7 +437,7 @@ export default function App() {
             reconciled.changedLogs.length > 0
               ? { ...baseState, fuelLogs: reconciled.logs }
               : baseState;
-          commitState(nextState);
+          commitState(nextState, { skipMirrorPush: true });
           if (baseState === localCached || reconciled.changedLogs.length > 0) {
             void apiFetch('/api/sync-import', {
               method: 'POST',
@@ -406,6 +479,35 @@ export default function App() {
       }
       if (!active || !authUser) return;
 
+      const configLoadGen = ++gasConfigLoadGenRef.current;
+      void fsLoadGasWebhookUrl(authUser.uid)
+        .then((remoteUrl) => {
+          if (!active || gasConfigLoadGenRef.current !== configLoadGen) return;
+          const normalized = (remoteUrl ?? '').trim();
+          lastSavedRemoteGasUrlRef.current = normalized;
+          if (!normalized) return;
+
+          const saved = saveGasWebhookUrl(normalized);
+          gasUrlRef.current = saved;
+          setGasUrl(saved);
+          setGasSyncError(null);
+          setGasSyncStatus((prev) =>
+            prev === 'unconfigured' || prev === 'error'
+              ? loadGasLastSyncAt()
+                ? 'synced'
+                : 'idle'
+              : prev
+          );
+          if (isUsableGasWebhookUrl(saved) && lastCatchUpGasUrlRef.current !== saved) {
+            pendingCatchUpGasUrlRef.current = saved;
+            setGasCatchUpTick((tick) => tick + 1);
+          }
+        })
+        .catch(() => {
+          // Never block Firestore sync if optional config/app doc cannot be read
+        });
+
+      let isFirstSnapshot = true;
       unsubscribeFirestore = ensureSeededAndSubscribeToVehicle(
         authUser.uid,
         initialFallback,
@@ -419,7 +521,9 @@ export default function App() {
               ? { ...remoteState, fuelLogs: reconciled.logs }
               : remoteState;
 
-          commitState(effectiveRemote);
+          const shouldSkipMirror = isFirstSnapshot;
+          isFirstSnapshot = false;
+          commitState(effectiveRemote, shouldSkipMirror ? { skipMirrorPush: true } : undefined);
           setCloudSyncStatus('synced');
           setCloudSyncError(null);
           setLoading(false);
@@ -457,6 +561,20 @@ export default function App() {
     };
   }, [authReady, authUser, cloudReconnectTick]);
 
+  useEffect(() => {
+    if (loading || cloudSyncStatus === 'connecting') return;
+    if (authUser && cloudSyncStatus === 'local') return;
+    const pending = pendingCatchUpGasUrlRef.current;
+    if (!pending) return;
+    if (!isUsableGasWebhookUrl(pending) || lastCatchUpGasUrlRef.current === pending) {
+      pendingCatchUpGasUrlRef.current = null;
+      return;
+    }
+    pendingCatchUpGasUrlRef.current = null;
+    lastCatchUpGasUrlRef.current = pending;
+    void triggerBackgroundGasPush(latestStateRef.current, { urlOverride: pending }).catch(() => {});
+  }, [authUser, cloudSyncStatus, gasCatchUpTick, loading]);
+
   async function handleConnectCloud() {
     setCloudSyncError(null);
     setCloudSyncStatus('connecting');
@@ -470,6 +588,14 @@ export default function App() {
   }
 
   async function handleDisconnectCloud() {
+    if (gasUrlSaveTimerRef.current !== null) {
+      clearTimeout(gasUrlSaveTimerRef.current);
+      gasUrlSaveTimerRef.current = null;
+    }
+    lastSavedRemoteGasUrlRef.current = null;
+    pendingCatchUpGasUrlRef.current = null;
+    lastCatchUpGasUrlRef.current = null;
+    lastMirroredSigRef.current = null;
     await logoutGoogle();
     setCloudSyncStatus('local');
     setCloudSyncError(null);
@@ -1111,7 +1237,9 @@ export default function App() {
   }
 
   function handleChangeGasUrl(nextRawUrl: string) {
+    gasConfigLoadGenRef.current += 1;
     const saved = saveGasWebhookUrl(nextRawUrl);
+    gasUrlRef.current = saved;
     setGasUrl(saved);
     setGasSyncError(null);
     if (!saved) {
@@ -1119,6 +1247,14 @@ export default function App() {
     } else if (gasSyncStatus === 'unconfigured' || gasSyncStatus === 'error') {
       setGasSyncStatus(gasLastSyncAt ? 'synced' : 'idle');
     }
+
+    if (gasUrlSaveTimerRef.current !== null) {
+      clearTimeout(gasUrlSaveTimerRef.current);
+    }
+    gasUrlSaveTimerRef.current = setTimeout(() => {
+      gasUrlSaveTimerRef.current = null;
+      persistGasUrlAndCatchUp(saved, { allowCatchUp: true });
+    }, 1000);
   }
 
   function handleToggleGasAutoSync(enabled: boolean) {
@@ -1134,6 +1270,16 @@ export default function App() {
     if (!targetUrl) {
       return { ok: false, message: 'กรุณาวาง URL ของ Google Apps Script Web App ก่อน' };
     }
+
+    if (gasUrlSaveTimerRef.current !== null) {
+      clearTimeout(gasUrlSaveTimerRef.current);
+      gasUrlSaveTimerRef.current = null;
+    }
+    if (isUsableGasWebhookUrl(targetUrl)) {
+      lastCatchUpGasUrlRef.current = targetUrl;
+      pendingCatchUpGasUrlRef.current = null;
+    }
+    persistGasUrlAndCatchUp(targetUrl, { allowCatchUp: false });
 
     if (direction === 'push') {
       return triggerBackgroundGasPush(latestStateRef.current, {
