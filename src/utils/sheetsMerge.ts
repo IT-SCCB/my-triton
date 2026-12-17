@@ -614,7 +614,7 @@ export function mergeSheetsPayloadIntoState(
       const existingLog = next.fuelLogs.find(
         (existing) =>
           (incomingId && existing.id === incomingId) ||
-          (existing.date === date && existing.odometer === odometer)
+          existing.odometer === odometer
       );
       if (existingLog) {
         // รอบนี้มีอยู่แล้ว แต่ยังไม่มีระดับน้ำมัน — เติมระดับจากชีตลงไป
@@ -723,24 +723,31 @@ export function mergeSheetsPayloadIntoState(
         ).trim() || 'นำเข้าจาก Google Sheets';
       const incomingId = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : '';
 
+      const totalCost = partsCost + laborCost;
       const normalizedTitle = normalizeServiceTitleForCompare(title);
       const isDuplicate = next.services.some((existing) => {
         if (incomingId && existing.id === incomingId) return true;
-        if (existing.date !== date || existing.odometer !== odometer) {
-          return false;
-        }
         const existingNorm = normalizeServiceTitleForCompare(existing.title);
-        if (existingNorm === normalizedTitle) return true;
-        // ชื่อเดียวกันแต่ต่อท้ายต่างกันเล็กน้อย (เช่น "พร้อมค่าแรง") — ถือว่าเป็นรายการเดิม
-        const shorter =
-          existingNorm.length <= normalizedTitle.length
-            ? existingNorm
-            : normalizedTitle;
-        const longer =
-          existingNorm.length <= normalizedTitle.length
-            ? normalizedTitle
-            : existingNorm;
-        return shorter.length >= 8 && longer.includes(shorter);
+        let titleMatches = existingNorm === normalizedTitle;
+        if (!titleMatches) {
+          // ชื่อเดียวกันแต่ต่อท้ายต่างกันเล็กน้อย (เช่น "พร้อมค่าแรง") — ถือว่าเป็นรายการเดิม
+          const shorter =
+            existingNorm.length <= normalizedTitle.length
+              ? existingNorm
+              : normalizedTitle;
+          const longer =
+            existingNorm.length <= normalizedTitle.length
+              ? normalizedTitle
+              : existingNorm;
+          titleMatches = shorter.length >= 8 && longer.includes(shorter);
+        }
+        if (!titleMatches) return false;
+        const existingTotalCost = Number.isFinite(Number(existing.totalCost))
+          ? Number(existing.totalCost)
+          : Number(existing.partsCost || 0) + Number(existing.laborCost || 0);
+        const sameTotalCost = existingTotalCost === totalCost;
+        const sameDateAndOdo = existing.date === date && existing.odometer === odometer;
+        return sameTotalCost || sameDateAndOdo;
       });
       if (isDuplicate) continue;
 
@@ -752,7 +759,7 @@ export function mergeSheetsPayloadIntoState(
         odometer,
         partsCost,
         laborCost,
-        totalCost: partsCost + laborCost,
+        totalCost,
         intervalKm,
         intervalMonths,
         scheduleKey,

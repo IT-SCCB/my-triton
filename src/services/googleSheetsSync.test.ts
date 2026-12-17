@@ -597,3 +597,74 @@ test('dedupAdoptedState deduplicates services by id and fallback key, and fuelLo
   assert.equal(cleaned.fuelLogs[0].id, firstFuel.id);
   assert.equal(cleaned.fuelLogs[1].id, 'fuel-distinct-id');
 });
+
+test('mergeSheetsPayloadIntoState deduplicates maintenance by normalized title + totalCost (or date+odometer) and fuel logs by odometer regardless of date', () => {
+  const existingSrv = SEED_VEHICLE_STATE.services.find((s) => s.title === 'เปลี่ยนถ่ายน้ำมันเครื่อง');
+  assert.ok(existingSrv);
+  const existingFuel = SEED_VEHICLE_STATE.fuelLogs.find((f) => f.odometer === 233850);
+  assert.ok(existingFuel);
+
+  const result = mergeSheetsPayloadIntoState(SEED_VEHICLE_STATE, {
+    sheetMaintenanceLogs: [
+      // Missing/different date and odometer, but normalized title + totalCost match -> duplicate
+      {
+        title: `  ${existingSrv.title}  `,
+        date: '2026-12-17',
+        odometer: 0,
+        totalCost: existingSrv.totalCost,
+      },
+      // Punctuation-variant title + matching totalCost, different date & odometer -> duplicate
+      {
+        title: 'ระบบแอร์ (ตรวจเช็กและเติมน้ำยาแอร์เพิ่ม)',
+        date: '',
+        odometer: '',
+        totalCost: 400,
+      },
+      // Matching title + date + odometer, different totalCost -> duplicate
+      {
+        title: existingSrv.title,
+        date: existingSrv.date,
+        odometer: existingSrv.odometer,
+        totalCost: existingSrv.totalCost + 250,
+      },
+      // Matching title, but different cost AND different date/odometer -> genuinely new
+      {
+        title: existingSrv.title,
+        date: '2026-12-20',
+        odometer: 243589,
+        totalCost: existingSrv.totalCost + 150,
+      },
+    ],
+    sheetFuelLogs: [
+      // Same odometer as existing fuel log, different date -> duplicate (still enriches fuelPercent)
+      {
+        date: '2026-12-17',
+        odometer: existingFuel.odometer,
+        amount: 1200,
+        liters: 35.768,
+        pricePerLiter: 33.55,
+        fuelPercent: 62,
+      },
+      // Missing date, same odometer -> duplicate
+      {
+        date: '',
+        odometer: existingFuel.odometer,
+        amount: 1200,
+        liters: 35.768,
+        pricePerLiter: 33.55,
+      },
+    ],
+  });
+
+  assert.equal(result.addedServiceCount, 1);
+  assert.equal(result.addedFuelCount, 0);
+  assert.equal(
+    result.state.fuelLogs.find((f) => f.odometer === existingFuel.odometer)?.fuelPercent,
+    62
+  );
+  assert.ok(
+    result.state.services.some(
+      (s) => s.title === existingSrv.title && s.odometer === 243589 && s.totalCost === existingSrv.totalCost + 150
+    )
+  );
+});
