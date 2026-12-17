@@ -97,7 +97,11 @@ import {
   type BrowserPermissionState,
 } from './utils/notifications';
 import { apiFetch, ServerUnavailableError } from './utils/serverApi';
-import { mergeSheetsPayloadIntoState } from './utils/sheetsMerge';
+import {
+  dedupAdoptedState,
+  isRemoteSheetAhead,
+  mergeSheetsPayloadIntoState,
+} from './utils/sheetsMerge';
 import {
   applyThemeToBody,
   resolveInitialTheme,
@@ -237,20 +241,22 @@ export default function App() {
   );
   const [gasSyncError, setGasSyncError] = useState<string | null>(null);
 
-  const [gasCatchUpTick, setGasCatchUpTick] = useState(0);
+  const [gasFreshnessTick, setGasFreshnessTick] = useState(0);
 
   const authUserRef = useRef(authUser);
   authUserRef.current = authUser;
   const prevAuthUidRef = useRef<string | null>(null);
   const gasUrlRef = useRef(gasUrl);
   gasUrlRef.current = gasUrl;
-  // คิวส่งขึ้น Sheets แบบต่อกันทีละครั้ง
+  // คิวงาน Sheets แบบต่อกันทีละครั้ง (ตรวจความใหม่ + ส่งข้อมูล)
   const gasPushChainRef = useRef<Promise<void>>(Promise.resolve());
   const gasUrlSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const gasConfigLoadGenRef = useRef(0);
   const lastSavedRemoteGasUrlRef = useRef<string | null>(null);
-  const pendingCatchUpGasUrlRef = useRef<string | null>(null);
-  const lastCatchUpGasUrlRef = useRef<string | null>(null);
+  const hasFirstFirestoreSnapshotRef = useRef(false);
+  const gasConfigLoadedRef = useRef(false);
+  const startupFreshnessCheckedKeyRef = useRef<string | null>(null);
+  const sheetAdoptionGenRef = useRef(0);
   const lastMirroredSigRef = useRef<string | null>(null);
 
   function updateNotificationPrefs(
@@ -265,7 +271,7 @@ export default function App() {
     });
   }
 
-  function persistGasUrlAndCatchUp(saved: string, options: { allowCatchUp: boolean }) {
+  function persistGasUrl(saved: string) {
     if (saved && !isUsableGasWebhookUrl(saved)) {
       return;
     }
@@ -280,22 +286,56 @@ export default function App() {
         }
       });
     }
+  }
 
-    if (!saved) {
-      pendingCatchUpGasUrlRef.current = null;
-      lastCatchUpGasUrlRef.current = null;
-      return;
+  async function checkSheetFreshnessAndAdopt(
+    targetUrl: string,
+    compareState: VehicleMaintenanceState
+  ): Promise<{ ahead: boolean; adopted: boolean }> {
+    const { hasData, data } = await pullFromGoogleSheets(targetUrl);
+    if (!hasData) {
+      return { ahead: false, adopted: false };
     }
+    const freshness = isRemoteSheetAhead(compareState, data);
+    if (!freshness.ahead) {
+      return { ahead: false, adopted: false };
+    }
+    const importResult = await handleImportCloudState(data, {
+      skipMirrorPush: true,
+      dedup: true,
+    });
+    sheetAdoptionGenRef.current += 1;
+    lastMirroredSigRef.current = `${targetUrl}\n${JSON.stringify(importResult.state)}`;
+    const nowIso = new Date().toISOString();
+    setGasSyncStatus('synced');
+    setGasSyncError(null);
+    setGasLastDirection('pull');
+    setGasLastSyncAt(nowIso);
+    saveGasLastSyncAt(nowIso);
+    return { ahead: true, adopted: true };
+  }
 
-    if (options.allowCatchUp && lastCatchUpGasUrlRef.current !== saved) {
-      pendingCatchUpGasUrlRef.current = saved;
-      setGasCatchUpTick((tick) => tick + 1);
-    }
+  function mirrorSignedInEdit(
+    baseline: VehicleMaintenanceState,
+    fallbackNext: VehicleMaintenanceState
+  ) {
+    const targetUrl = gasUrlRef.current.trim();
+    if (!targetUrl || !isUsableGasWebhookUrl(targetUrl)) return;
+    void triggerBackgroundGasPush(fallbackNext, {
+      urlOverride: targetUrl,
+      freshnessBaseline: baseline,
+      useLatestOnPush: true,
+    }).catch(() => {});
   }
 
   async function triggerBackgroundGasPush(
     nextState: VehicleMaintenanceState,
-    options?: { forceManual?: boolean; urlOverride?: string }
+    options?: {
+      forceManual?: boolean;
+      urlOverride?: string;
+      freshnessBaseline?: VehicleMaintenanceState;
+      useLatestOnPush?: boolean;
+    }
   ): Promise<{ ok: boolean; message: string }> {
     const targetUrl = (options?.urlOverride ?? gasUrlRef.current).trim();
     if (!targetUrl) {
@@ -311,20 +351,52 @@ export default function App() {
       return { ok: false, message: msg };
     }
 
-    // ต่อคิวหลัง push ก่อนหน้า: รอให้ push ที่กำลังวิ่งอยู่จบก่อน แล้วค่อยส่งของตัวเอง
+    const isManual = Boolean(options?.forceManual);
+    const startAdoptionGen = sheetAdoptionGenRef.current;
+    const baseline = options?.freshnessBaseline ?? nextState;
+
+    // ต่อคิวหลังงาน Sheets ก่อนหน้า: รอให้จบก่อน แล้วค่อยตรวจสอบ/ส่งของตัวเอง
     // ผลที่คืนคือผลของ push ตัวเองจริง ๆ (ไม่ใช่แค่ "กำลังรอ")
     const run = gasPushChainRef.current.then(async () => {
-      const sig = `${targetUrl}\n${JSON.stringify(nextState)}`;
-      if (!options?.forceManual && lastMirroredSigRef.current === sig) {
+      if (!isManual && sheetAdoptionGenRef.current !== startAdoptionGen) {
+        return { ok: true, message: 'ใช้ข้อมูลล่าสุดจาก Google Sheets แล้ว' };
+      }
+
+      const resolveStateToPush = () =>
+        options?.useLatestOnPush && latestStateRef.current !== baseline
+          ? latestStateRef.current
+          : nextState;
+
+      const initialCandidate = isManual ? nextState : resolveStateToPush();
+      const initialSig = `${targetUrl}\n${JSON.stringify(initialCandidate)}`;
+      if (!isManual && lastMirroredSigRef.current === initialSig) {
         return { ok: true, message: 'ส่งข้อมูลขึ้น Google Sheets สำเร็จเรียบร้อยแล้ว' };
       }
 
-      lastMirroredSigRef.current = sig;
       setGasSyncStatus('syncing');
       setGasSyncError(null);
 
       try {
-        await pushToGoogleSheets(targetUrl, nextState);
+        if (!isManual) {
+          const check = await checkSheetFreshnessAndAdopt(targetUrl, baseline);
+          if (check.ahead) {
+            return {
+              ok: true,
+              message: 'พบข้อมูลใหม่กว่าใน Google Sheets จึงดึงมาใช้แทนการส่งทับ',
+            };
+          }
+        }
+
+        const stateToPush = isManual ? nextState : resolveStateToPush();
+        const sig = `${targetUrl}\n${JSON.stringify(stateToPush)}`;
+        if (!isManual && lastMirroredSigRef.current === sig) {
+          setGasSyncStatus('synced');
+          setGasSyncError(null);
+          return { ok: true, message: 'ส่งข้อมูลขึ้น Google Sheets สำเร็จเรียบร้อยแล้ว' };
+        }
+
+        await pushToGoogleSheets(targetUrl, stateToPush);
+        lastMirroredSigRef.current = sig;
         const nowIso = new Date().toISOString();
         setGasSyncStatus('synced');
         setGasSyncError(null);
@@ -349,8 +421,14 @@ export default function App() {
 
   function commitState(
     next: VehicleMaintenanceState,
-    options?: { autoPush?: boolean; skipMirrorPush?: boolean }
+    options?: {
+      autoPush?: boolean;
+      skipMirrorPush?: boolean;
+      freshnessBaseline?: VehicleMaintenanceState;
+      useLatestOnPush?: boolean;
+    }
   ) {
+    const previous = options?.freshnessBaseline ?? latestStateRef.current;
     latestStateRef.current = next;
     setState(next);
     try {
@@ -361,7 +439,11 @@ export default function App() {
     if (!options?.skipMirrorPush) {
       const targetUrl = gasUrlRef.current.trim();
       if (targetUrl && isUsableGasWebhookUrl(targetUrl)) {
-        void triggerBackgroundGasPush(next, { urlOverride: targetUrl }).catch(() => {});
+        void triggerBackgroundGasPush(next, {
+          urlOverride: targetUrl,
+          freshnessBaseline: previous,
+          useLatestOnPush: options?.useLatestOnPush,
+        }).catch(() => {});
       }
     }
   }
@@ -408,8 +490,9 @@ export default function App() {
     const nextUid = authUser?.uid ?? null;
     if (prevAuthUidRef.current !== null && prevAuthUidRef.current !== nextUid) {
       lastSavedRemoteGasUrlRef.current = null;
-      pendingCatchUpGasUrlRef.current = null;
-      lastCatchUpGasUrlRef.current = null;
+      hasFirstFirestoreSnapshotRef.current = false;
+      gasConfigLoadedRef.current = false;
+      startupFreshnessCheckedKeyRef.current = null;
       lastMirroredSigRef.current = null;
     }
     prevAuthUidRef.current = nextUid;
@@ -479,6 +562,8 @@ export default function App() {
       }
       if (!active || !authUser) return;
 
+      hasFirstFirestoreSnapshotRef.current = false;
+      gasConfigLoadedRef.current = false;
       const configLoadGen = ++gasConfigLoadGenRef.current;
       void fsLoadGasWebhookUrl(authUser.uid)
         .then((remoteUrl) => {
@@ -498,13 +583,14 @@ export default function App() {
                 : 'idle'
               : prev
           );
-          if (isUsableGasWebhookUrl(saved) && lastCatchUpGasUrlRef.current !== saved) {
-            pendingCatchUpGasUrlRef.current = saved;
-            setGasCatchUpTick((tick) => tick + 1);
-          }
         })
         .catch(() => {
           // Never block Firestore sync if optional config/app doc cannot be read
+        })
+        .finally(() => {
+          if (!active) return;
+          gasConfigLoadedRef.current = true;
+          setGasFreshnessTick((tick) => tick + 1);
         });
 
       let isFirstSnapshot = true;
@@ -521,12 +607,16 @@ export default function App() {
               ? { ...remoteState, fuelLogs: reconciled.logs }
               : remoteState;
 
-          const shouldSkipMirror = isFirstSnapshot;
+          const wasFirstSnapshot = isFirstSnapshot;
           isFirstSnapshot = false;
-          commitState(effectiveRemote, shouldSkipMirror ? { skipMirrorPush: true } : undefined);
+          commitState(effectiveRemote, { skipMirrorPush: true });
           setCloudSyncStatus('synced');
           setCloudSyncError(null);
           setLoading(false);
+          if (wasFirstSnapshot) {
+            hasFirstFirestoreSnapshotRef.current = true;
+            setGasFreshnessTick((tick) => tick + 1);
+          }
 
           const sig = remoteState.fuelLogs.map((l) => `${l.id}:${l.odometer}:${l.distance}`).join('|');
           if (
@@ -562,18 +652,28 @@ export default function App() {
   }, [authReady, authUser, cloudReconnectTick]);
 
   useEffect(() => {
-    if (loading || cloudSyncStatus === 'connecting') return;
-    if (authUser && cloudSyncStatus === 'local') return;
-    const pending = pendingCatchUpGasUrlRef.current;
-    if (!pending) return;
-    if (!isUsableGasWebhookUrl(pending) || lastCatchUpGasUrlRef.current === pending) {
-      pendingCatchUpGasUrlRef.current = null;
-      return;
-    }
-    pendingCatchUpGasUrlRef.current = null;
-    lastCatchUpGasUrlRef.current = pending;
-    void triggerBackgroundGasPush(latestStateRef.current, { urlOverride: pending }).catch(() => {});
-  }, [authUser, cloudSyncStatus, gasCatchUpTick, loading]);
+    if (!authUser || loading || cloudSyncStatus !== 'synced') return;
+    if (!hasFirstFirestoreSnapshotRef.current || !gasConfigLoadedRef.current) return;
+    const targetUrl = gasUrlRef.current.trim();
+    if (!targetUrl || !isUsableGasWebhookUrl(targetUrl)) return;
+    const checkKey = `${authUser.uid}\n${targetUrl}`;
+    if (startupFreshnessCheckedKeyRef.current === checkKey) return;
+    startupFreshnessCheckedKeyRef.current = checkKey;
+
+    const expectedUid = authUser.uid;
+    const run = gasPushChainRef.current.then(async () => {
+      if (authUserRef.current?.uid !== expectedUid) return;
+      try {
+        await checkSheetFreshnessAndAdopt(targetUrl, latestStateRef.current);
+      } catch {
+        // Never block Firestore sync or UI if startup freshness check fails
+      }
+    });
+    gasPushChainRef.current = run.then(
+      () => undefined,
+      () => undefined
+    );
+  }, [authUser, cloudSyncStatus, gasFreshnessTick, loading]);
 
   async function handleConnectCloud() {
     setCloudSyncError(null);
@@ -593,8 +693,9 @@ export default function App() {
       gasUrlSaveTimerRef.current = null;
     }
     lastSavedRemoteGasUrlRef.current = null;
-    pendingCatchUpGasUrlRef.current = null;
-    lastCatchUpGasUrlRef.current = null;
+    hasFirstFirestoreSnapshotRef.current = false;
+    gasConfigLoadedRef.current = false;
+    startupFreshnessCheckedKeyRef.current = null;
     lastMirroredSigRef.current = null;
     await logoutGoogle();
     setCloudSyncStatus('local');
@@ -611,8 +712,13 @@ export default function App() {
 
   async function handleUpdateFuelGauge(fuelPercent: number) {
     if (authUser) {
+      const baseline = latestStateRef.current;
       try {
         await fsUpdateFuelGauge(authUser.uid, fuelPercent);
+        mirrorSignedInEdit(baseline, {
+          ...baseline,
+          vehicle: { ...baseline.vehicle, fuelPercent },
+        });
         return;
       } catch (err) {
         setCloudSyncError(formatCloudErrorMessage(err));
@@ -645,8 +751,28 @@ export default function App() {
     note?: string;
   }) {
     if (authUser) {
+      const baseline = latestStateRef.current;
       try {
         await fsUpdateOdometer(authUser.uid, payload);
+        mirrorSignedInEdit(baseline, {
+          ...baseline,
+          vehicle: {
+            ...baseline.vehicle,
+            currentOdometer: payload.odometer,
+            lastUpdatedDate: payload.date,
+            lastUpdatedSource: payload.source,
+          },
+          odometerLogs: [
+            {
+              id: `odo-${Date.now()}`,
+              date: payload.date,
+              odometer: payload.odometer,
+              source: payload.source,
+              note: payload.note,
+            },
+            ...baseline.odometerLogs,
+          ],
+        });
         return;
       } catch (err) {
         setCloudSyncError(formatCloudErrorMessage(err));
@@ -719,8 +845,15 @@ export default function App() {
       };
 
       if (authUser) {
+        const baseline = latestStateRef.current;
         try {
           await fsUpdateFuelLog(authUser.uid, updatedEntry);
+          mirrorSignedInEdit(baseline, {
+            ...baseline,
+            fuelLogs: baseline.fuelLogs.map((l) =>
+              l.id === payload.id ? updatedEntry : l
+            ),
+          });
           return;
         } catch (err) {
           setCloudSyncError(formatCloudErrorMessage(err));
@@ -767,10 +900,23 @@ export default function App() {
     };
 
     if (authUser) {
+      const baseline = latestStateRef.current;
       try {
         await fsAddFuelLog(authUser.uid, newEntry, {
-          updateVehicleOdo: payload.odometer > state.vehicle.currentOdometer,
+          updateVehicleOdo: payload.odometer > baseline.vehicle.currentOdometer,
           newFuelPercent: payload.newFuelPercent,
+        });
+        mirrorSignedInEdit(baseline, {
+          ...baseline,
+          vehicle: {
+            ...baseline.vehicle,
+            currentOdometer: Math.max(baseline.vehicle.currentOdometer, payload.odometer),
+            fuelPercent:
+              payload.newFuelPercent !== undefined
+                ? payload.newFuelPercent
+                : baseline.vehicle.fuelPercent,
+          },
+          fuelLogs: [...baseline.fuelLogs, newEntry],
         });
         return;
       } catch (err) {
@@ -808,8 +954,13 @@ export default function App() {
 
   async function handleDeleteFuelLog(id: string) {
     if (authUser) {
+      const baseline = latestStateRef.current;
       try {
         await fsDeleteFuelLog(authUser.uid, id);
+        mirrorSignedInEdit(baseline, {
+          ...baseline,
+          fuelLogs: baseline.fuelLogs.filter((l) => l.id !== id),
+        });
         return;
       } catch (err) {
         setCloudSyncError(formatCloudErrorMessage(err));
@@ -838,6 +989,7 @@ export default function App() {
     });
     if (result.changedLogs.length === 0) return;
 
+    const baseline = latestStateRef.current;
     if (authUser) {
       try {
         await fsBatchUpdateFuelLogs(authUser.uid, result.changedLogs);
@@ -850,7 +1002,11 @@ export default function App() {
       ...state,
       fuelLogs: result.logs,
     };
-    commitState(nextState, { autoPush: true });
+    commitState(nextState, {
+      autoPush: true,
+      freshnessBaseline: baseline,
+      useLatestOnPush: Boolean(authUser),
+    });
     void apiFetch('/api/sync-import', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -888,13 +1044,19 @@ export default function App() {
     };
 
     if (authUser) {
+      const baseline = latestStateRef.current;
       try {
-        await fsSaveService(
-          authUser.uid,
-          record,
-          isEdit,
-          !isEdit && record.odometer > state.vehicle.currentOdometer
-        );
+        const shouldBumpOdo = !isEdit && record.odometer > baseline.vehicle.currentOdometer;
+        await fsSaveService(authUser.uid, record, isEdit, shouldBumpOdo);
+        mirrorSignedInEdit(baseline, {
+          ...baseline,
+          vehicle: shouldBumpOdo
+            ? { ...baseline.vehicle, currentOdometer: record.odometer }
+            : baseline.vehicle,
+          services: isEdit
+            ? baseline.services.map((s) => (s.id === record.id ? record : s))
+            : [record, ...baseline.services],
+        });
         return;
       } catch (err) {
         setCloudSyncError(formatCloudErrorMessage(err));
@@ -956,14 +1118,28 @@ export default function App() {
     const todayIso = getTodayIsoDate();
     const revisionNote = `รีเซ็ตรอบใหม่ที่เลขไมล์ ${state.vehicle.currentOdometer.toLocaleString('th-TH')} กม.`;
     if (authUser) {
+      const baseline = latestStateRef.current;
       try {
         await fsResetServiceCycle(
           authUser.uid,
           serviceId,
           todayIso,
-          state.vehicle.currentOdometer,
+          baseline.vehicle.currentOdometer,
           revisionNote
         );
+        mirrorSignedInEdit(baseline, {
+          ...baseline,
+          services: baseline.services.map((s) =>
+            s.id === serviceId
+              ? {
+                  ...s,
+                  date: todayIso,
+                  odometer: baseline.vehicle.currentOdometer,
+                  revisionNote,
+                }
+              : s
+          ),
+        });
         return;
       } catch (err) {
         setCloudSyncError(formatCloudErrorMessage(err));
@@ -998,8 +1174,13 @@ export default function App() {
 
   async function handleDeleteService(id: string) {
     if (authUser) {
+      const baseline = latestStateRef.current;
       try {
         await fsDeleteService(authUser.uid, id);
+        mirrorSignedInEdit(baseline, {
+          ...baseline,
+          services: baseline.services.filter((s) => s.id !== id),
+        });
         return;
       } catch (err) {
         setCloudSyncError(formatCloudErrorMessage(err));
@@ -1023,8 +1204,19 @@ export default function App() {
 
   async function handleSaveLegalDocument(docItem: LegalDocuments, isEdit: boolean) {
     if (authUser) {
+      const baseline = latestStateRef.current;
       try {
         await fsSaveLegalDocument(authUser.uid, docItem, isEdit);
+        const existingDocs = baseline.legalDocuments ?? [];
+        const nextDocs = isEdit
+          ? existingDocs.map((d) => (d.id === docItem.id ? docItem : d))
+          : [docItem, ...existingDocs];
+        mirrorSignedInEdit(baseline, {
+          ...baseline,
+          legalDocuments: [...nextDocs].sort((a, b) =>
+            a.expiryDate.localeCompare(b.expiryDate)
+          ),
+        });
         return;
       } catch (err) {
         setCloudSyncError(formatCloudErrorMessage(err));
@@ -1061,8 +1253,13 @@ export default function App() {
 
   async function handleDeleteLegalDocument(docId: string) {
     if (authUser) {
+      const baseline = latestStateRef.current;
       try {
         await fsDeleteLegalDocument(authUser.uid, docId);
+        mirrorSignedInEdit(baseline, {
+          ...baseline,
+          legalDocuments: (baseline.legalDocuments ?? []).filter((d) => d.id !== docId),
+        });
         return;
       } catch (err) {
         setCloudSyncError(formatCloudErrorMessage(err));
@@ -1091,8 +1288,13 @@ export default function App() {
       [key]: intervalKm,
     };
     if (authUser) {
+      const baseline = latestStateRef.current;
       try {
         await fsUpdateScheduleIntervals(authUser.uid, nextIntervals);
+        mirrorSignedInEdit(baseline, {
+          ...baseline,
+          scheduleIntervals: nextIntervals,
+        });
         return;
       } catch (err) {
         setCloudSyncError(formatCloudErrorMessage(err));
@@ -1118,16 +1320,21 @@ export default function App() {
     }
   }
 
-  async function handleImportCloudState(cloudPayload: unknown): Promise<{
+  async function handleImportCloudState(
+    cloudPayload: unknown,
+    options?: { skipMirrorPush?: boolean; dedup?: boolean }
+  ): Promise<{
+    state: VehicleMaintenanceState;
     addedFuelCount: number;
     addedServiceCount: number;
     updatedOdometer: boolean;
   }> {
+    const activeUser = authUserRef.current;
     const currentBaseline = latestStateRef.current;
     const localMerge = mergeSheetsPayloadIntoState(currentBaseline, cloudPayload);
 
     let next: VehicleMaintenanceState;
-    if (authUser) {
+    if (activeUser) {
       // เมื่อเชื่อมต่อ Firestore แล้ว ให้ผสานข้อมูลกับสถานะล่าสุดจาก Firestore โดยตรง
       next = localMerge.state;
     } else {
@@ -1153,27 +1360,29 @@ export default function App() {
       }
     }
 
-    const reconciled = reconcileFuelLogsWithOdometer(next.fuelLogs, {
-      odometerLogs: next.odometerLogs,
+    const deduped = options?.dedup === false ? next : dedupAdoptedState(next);
+    const reconciled = reconcileFuelLogsWithOdometer(deduped.fuelLogs, {
+      odometerLogs: deduped.odometerLogs,
     });
     const normalizedNext: VehicleMaintenanceState = {
-      ...next,
+      ...deduped,
       vehicle: {
-        ...next.vehicle,
-        imageUrl: normalizeVehicleImageUrl(next.vehicle.imageUrl),
+        ...deduped.vehicle,
+        imageUrl: normalizeVehicleImageUrl(deduped.vehicle.imageUrl),
       },
-      fuelLogs: reconciled.changedLogs.length > 0 ? reconciled.logs : next.fuelLogs,
+      fuelLogs: reconciled.changedLogs.length > 0 ? reconciled.logs : deduped.fuelLogs,
     };
 
-    if (authUser) {
+    if (activeUser) {
       try {
-        await fsCreateOrResetVehicleWithBatch(authUser.uid, currentBaseline, normalizedNext);
+        await fsCreateOrResetVehicleWithBatch(activeUser.uid, currentBaseline, normalizedNext);
       } catch (err) {
         setCloudSyncError(formatCloudErrorMessage(err));
       }
     }
-    commitState(normalizedNext);
+    commitState(normalizedNext, { skipMirrorPush: options?.skipMirrorPush ?? true });
     return {
+      state: normalizedNext,
       addedFuelCount: localMerge.addedFuelCount,
       addedServiceCount: localMerge.addedServiceCount,
       updatedOdometer: localMerge.updatedOdometer,
@@ -1181,11 +1390,12 @@ export default function App() {
   }
 
   async function handleApplyDrivePatch(patch: ImportedVehiclePatch) {
-    const next = mergeImportedPatch(state, patch);
+    const baseline = latestStateRef.current;
+    const next = mergeImportedPatch(baseline, patch);
     if (authUser) {
       try {
-        await fsCreateOrResetVehicleWithBatch(authUser.uid, state, next);
-        commitState(next);
+        await fsCreateOrResetVehicleWithBatch(authUser.uid, baseline, next);
+        commitState(next, { freshnessBaseline: baseline, useLatestOnPush: true });
         void apiFetch('/api/sync-import', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1208,17 +1418,18 @@ export default function App() {
         throw new Error(err.error ?? 'อัปเดตข้อมูลไม่สำเร็จ');
       }
       const serverNext = (await res.json()) as VehicleMaintenanceState;
-      commitState(serverNext, { autoPush: true });
+      commitState(serverNext, { autoPush: true, freshnessBaseline: baseline });
     } catch {
-      commitState(next, { autoPush: true });
+      commitState(next, { autoPush: true, freshnessBaseline: baseline });
     }
   }
 
   async function handleResetSeed() {
+    const baseline = latestStateRef.current;
     let firestoreSucceeded = false;
     if (authUser) {
       try {
-        await fsCreateOrResetVehicleWithBatch(authUser.uid, state, SEED_VEHICLE_STATE);
+        await fsCreateOrResetVehicleWithBatch(authUser.uid, baseline, SEED_VEHICLE_STATE);
         firestoreSucceeded = true;
       } catch (err) {
         setCloudSyncError(formatCloudErrorMessage(err));
@@ -1228,9 +1439,17 @@ export default function App() {
       const res = await apiFetch('/api/reset', { method: 'POST' });
       if (!res.ok) throw new Error('Failed to reset');
       const next = (await res.json()) as VehicleMaintenanceState;
-      commitState(next, { autoPush: !firestoreSucceeded });
+      commitState(next, {
+        autoPush: !firestoreSucceeded,
+        freshnessBaseline: baseline,
+        useLatestOnPush: firestoreSucceeded,
+      });
     } catch {
-      commitState(SEED_VEHICLE_STATE, { autoPush: !firestoreSucceeded });
+      commitState(SEED_VEHICLE_STATE, {
+        autoPush: !firestoreSucceeded,
+        freshnessBaseline: baseline,
+        useLatestOnPush: firestoreSucceeded,
+      });
     } finally {
       setConfirmReset(false);
     }
@@ -1253,7 +1472,7 @@ export default function App() {
     }
     gasUrlSaveTimerRef.current = setTimeout(() => {
       gasUrlSaveTimerRef.current = null;
-      persistGasUrlAndCatchUp(saved, { allowCatchUp: true });
+      persistGasUrl(saved);
     }, 1000);
   }
 
@@ -1275,11 +1494,7 @@ export default function App() {
       clearTimeout(gasUrlSaveTimerRef.current);
       gasUrlSaveTimerRef.current = null;
     }
-    if (isUsableGasWebhookUrl(targetUrl)) {
-      lastCatchUpGasUrlRef.current = targetUrl;
-      pendingCatchUpGasUrlRef.current = null;
-    }
-    persistGasUrlAndCatchUp(targetUrl, { allowCatchUp: false });
+    persistGasUrl(targetUrl);
 
     if (direction === 'push') {
       return triggerBackgroundGasPush(latestStateRef.current, {
@@ -1298,7 +1513,13 @@ export default function App() {
         updatedOdometer: false,
       };
       if (hasData) {
-        importSummary = await handleImportCloudState(data);
+        const importResult = await handleImportCloudState(data, {
+          skipMirrorPush: true,
+          dedup: true,
+        });
+        importSummary = importResult;
+        sheetAdoptionGenRef.current += 1;
+        lastMirroredSigRef.current = `${targetUrl}\n${JSON.stringify(importResult.state)}`;
       }
       const nowIso = new Date().toISOString();
       setGasSyncStatus('synced');

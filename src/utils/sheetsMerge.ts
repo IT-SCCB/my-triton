@@ -156,6 +156,135 @@ export function normalizeServiceTitleForCompare(raw: unknown): string {
     .trim();
 }
 
+function readOptionalFiniteNumber(raw: unknown): number | null {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? raw : null;
+  }
+  if (typeof raw === 'string') {
+    const cleaned = raw.replace(/,/g, '').replace(/[^\d.-]/g, '').trim();
+    if (!cleaned) return null;
+    const num = Number(cleaned);
+    return Number.isFinite(num) ? num : null;
+  }
+  return null;
+}
+
+function countDistinctFuelEntries(entries: unknown[]): number {
+  const seenIds = new Set<string>();
+  let count = 0;
+  for (const entry of entries) {
+    if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+      const rawId = (entry as { id?: unknown }).id;
+      const id = typeof rawId === 'string' ? rawId.trim() : '';
+      if (id) {
+        if (seenIds.has(id)) continue;
+        seenIds.add(id);
+      }
+    }
+    count += 1;
+  }
+  return count;
+}
+
+export interface SheetFreshnessResult {
+  ahead: boolean;
+  remoteOdometer: number | null;
+  remoteFuelCount: number;
+}
+
+/**
+ * ตรวจสอบว่าข้อมูลใน Google Sheets ใหม่กว่าสถานะในเครื่องหรือไม่
+ * ใช้เลขไมล์จาก fullState.vehicle.currentOdometer (สำรอง top-level odometer)
+ * และจำนวน fuelLogs (เทียบแบบไม่นับ id ซ้ำเพื่อกันลูปนำเข้าซ้ำหลัง dedup)
+ */
+export function isRemoteSheetAhead(
+  localState: VehicleMaintenanceState,
+  cloudPayload: unknown
+): SheetFreshnessResult {
+  if (!cloudPayload || typeof cloudPayload !== 'object') {
+    return { ahead: false, remoteOdometer: null, remoteFuelCount: 0 };
+  }
+  const candidate = cloudPayload as CloudSheetsPayload;
+  const fullOdo = readOptionalFiniteNumber(candidate.fullState?.vehicle?.currentOdometer);
+  const topOdo = readOptionalFiniteNumber(candidate.odometer);
+  const remoteOdometer =
+    fullOdo !== null && fullOdo > 0 ? fullOdo : topOdo !== null ? topOdo : fullOdo;
+
+  const fullFuelCount = Array.isArray(candidate.fullState?.fuelLogs)
+    ? countDistinctFuelEntries(candidate.fullState.fuelLogs)
+    : null;
+  const topFuelCount = Array.isArray(candidate.fuelLogs)
+    ? countDistinctFuelEntries(candidate.fuelLogs)
+    : null;
+  const remoteFuelCount =
+    fullFuelCount !== null && topFuelCount !== null
+      ? Math.max(fullFuelCount, topFuelCount)
+      : fullFuelCount ?? topFuelCount ?? 0;
+
+  const localOdometer = Number.isFinite(localState.vehicle.currentOdometer)
+    ? localState.vehicle.currentOdometer
+    : 0;
+  const localFuelCount = Array.isArray(localState.fuelLogs)
+    ? localState.fuelLogs.length
+    : 0;
+
+  const ahead =
+    (remoteOdometer !== null && remoteOdometer > localOdometer) ||
+    remoteFuelCount > localFuelCount;
+
+  return { ahead, remoteOdometer, remoteFuelCount };
+}
+
+export function dedupFuelLogsById(logs: FuelLogEntry[]): FuelLogEntry[] {
+  const seenIds = new Set<string>();
+  const result: FuelLogEntry[] = [];
+  for (const log of logs) {
+    const id = typeof log.id === 'string' ? log.id.trim() : '';
+    if (id) {
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+    }
+    result.push(log);
+  }
+  return result;
+}
+
+export function dedupServices(services: ServiceRecord[]): ServiceRecord[] {
+  const seenIds = new Set<string>();
+  const seenSignatures = new Set<string>();
+  const result: ServiceRecord[] = [];
+  for (const service of services) {
+    const id = typeof service.id === 'string' ? service.id.trim() : '';
+    const dateKey = String(service.date ?? '').trim();
+    const odoKey = Number.isFinite(Number(service.odometer))
+      ? Math.round(Number(service.odometer))
+      : 0;
+    const titleKey = normalizeServiceTitleForCompare(service.title);
+    const costKey = Number.isFinite(Number(service.totalCost))
+      ? Number(service.totalCost)
+      : Number(service.partsCost || 0) + Number(service.laborCost || 0);
+    const fallbackKey = `${dateKey}|${odoKey}|${titleKey}|${costKey}`;
+
+    if ((id && seenIds.has(id)) || seenSignatures.has(fallbackKey)) {
+      continue;
+    }
+    if (id) seenIds.add(id);
+    seenSignatures.add(fallbackKey);
+    result.push(service);
+  }
+  return result;
+}
+
+export function dedupAdoptedState(
+  state: VehicleMaintenanceState
+): VehicleMaintenanceState {
+  return {
+    ...state,
+    services: dedupServices(Array.isArray(state.services) ? state.services : []),
+    fuelLogs: dedupFuelLogsById(Array.isArray(state.fuelLogs) ? state.fuelLogs : []),
+  };
+}
+
 export interface NormalizedLegacyGasPayload {
   sheetFuelLogs: Record<string, unknown>[];
   sheetMaintenanceLogs: Record<string, unknown>[];

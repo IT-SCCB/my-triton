@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SEED_VEHICLE_STATE } from '../data/seedData';
 import {
+  dedupAdoptedState,
   findLatestFuelLog,
+  isRemoteSheetAhead,
   mergeSheetsPayloadIntoState,
   normalizeLegacyGasPayload,
   normalizeSheetDateToIso,
@@ -508,4 +510,90 @@ test('mergeSheetsPayloadIntoState enriches an existing fill with the fuel level 
   });
   assert.equal(third.addedFuelCount, 0);
   assert.equal(third.state.vehicle.fuelPercent, 40);
+});
+
+test('isRemoteSheetAhead prefers fullState odometer, falls back to top-level odometer, and checks fuelLogs count', () => {
+  const local = structuredClone(SEED_VEHICLE_STATE);
+  local.vehicle.currentOdometer = 240000;
+
+  assert.equal(
+    isRemoteSheetAhead(local, {
+      odometer: 230000,
+      fullState: {
+        ...local,
+        vehicle: { ...local.vehicle, currentOdometer: 240500 },
+      },
+    }).ahead,
+    true
+  );
+
+  assert.equal(
+    isRemoteSheetAhead(local, {
+      odometer: 241000,
+      fullState: {
+        ...local,
+        vehicle: { ...local.vehicle, currentOdometer: 239000 },
+      },
+    }).ahead,
+    false
+  );
+
+  assert.equal(isRemoteSheetAhead(local, { odometer: 241000 }).ahead, true);
+  assert.equal(isRemoteSheetAhead(local, { odometer: 240000 }).ahead, false);
+
+  const extraFuel = {
+    ...local.fuelLogs[0],
+    id: 'fuel-extra-remote',
+    date: '2026-12-01',
+    odometer: 240000,
+  };
+  assert.equal(
+    isRemoteSheetAhead(local, {
+      fullState: { ...local, fuelLogs: [...local.fuelLogs, extraFuel] },
+    }).ahead,
+    true
+  );
+
+  // Duplicate fuelLog id in remote must not inflate count and falsely trigger ahead
+  assert.equal(
+    isRemoteSheetAhead(local, {
+      fullState: { ...local, fuelLogs: [...local.fuelLogs, { ...local.fuelLogs[0] }] },
+    }).ahead,
+    false
+  );
+
+  assert.equal(isRemoteSheetAhead(local, {}).ahead, false);
+});
+
+test('dedupAdoptedState deduplicates services by id and fallback key, and fuelLogs by id', () => {
+  const base = structuredClone(SEED_VEHICLE_STATE);
+  const firstSrv = base.services[0];
+  const firstFuel = base.fuelLogs[0];
+
+  const withDups = {
+    ...base,
+    services: [
+      firstSrv,
+      { ...firstSrv, title: 'Renamed duplicate id' },
+      {
+        ...firstSrv,
+        id: 'srv-sheet-dup-fallback',
+        title: ` ${firstSrv.title.replace(/:/g, ' ')} `,
+      },
+      { ...firstSrv, id: 'srv-distinct-cost', totalCost: firstSrv.totalCost + 100 },
+    ],
+    fuelLogs: [
+      firstFuel,
+      { ...firstFuel, note: 'Duplicate fuel id' },
+      { ...firstFuel, id: 'fuel-distinct-id' },
+    ],
+  };
+
+  const cleaned = dedupAdoptedState(withDups);
+  assert.equal(cleaned.services.length, 2);
+  assert.equal(cleaned.services[0].id, firstSrv.id);
+  assert.equal(cleaned.services[1].id, 'srv-distinct-cost');
+  assert.equal(cleaned.fuelLogs.length, 2);
+  assert.equal(cleaned.fuelLogs[0].id, firstFuel.id);
+  assert.equal(cleaned.fuelLogs[1].id, 'fuel-distinct-id');
 });
